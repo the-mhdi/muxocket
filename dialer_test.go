@@ -86,7 +86,7 @@ func TestDialer_UDP_LargePayload_BothDirections(t *testing.T) {
 			return
 		}
 		defer s.Close()
-		if s.config.MaxFrameDataSize != 1400-17 {
+		if s.config.MaxFrameDataSize != 1400-FrameHeaderLen {
 			srvErr <- errors.New("server frame size not clamped to MTU")
 			return
 		}
@@ -114,7 +114,7 @@ func TestDialer_UDP_LargePayload_BothDirections(t *testing.T) {
 		t.Fatalf("Dial over UDP: %v", err)
 	}
 	defer sess.Close()
-	if sess.config.MaxFrameDataSize != 1400-17 {
+	if sess.config.MaxFrameDataSize != 1400-FrameHeaderLen {
 		t.Fatalf("client did not adopt advertised frame size: %d", sess.config.MaxFrameDataSize)
 	}
 
@@ -283,7 +283,7 @@ func TestListener_PooledBuffer_KeyAliasing_Hijack(t *testing.T) {
 		sessionConfig:             DefaultConfig(),
 		handshakeTimeout:          time.Second,
 		AllowConnectionResumption: true,
-		sessions:                  make(map[string]*activeSession),
+		sessions:                  make(map[uint64]*activeSession),
 	}
 
 	doHandshake := func(pkt []byte) (*activeSession, []byte, error) {
@@ -312,7 +312,7 @@ func TestListener_PooledBuffer_KeyAliasing_Hijack(t *testing.T) {
 	}
 
 	_, victimPriv, _ := ed25519.GenerateKey(rand.Reader)
-	pkt, _ := BuildInitiatorHandshake([32]byte{}, 0, victimPriv)
+	pkt, _ := BuildInitiatorHandshake(0, 0, victimPriv)
 	victim, _, err := doHandshake(pkt)
 	if err != nil {
 		t.Fatal(err)
@@ -321,16 +321,14 @@ func TestListener_PooledBuffer_KeyAliasing_Hijack(t *testing.T) {
 
 	// Attacker opens its own fresh session, reusing the pooled buffer.
 	_, attackerPriv, _ := ed25519.GenerateKey(rand.Reader)
-	pkt2, _ := BuildInitiatorHandshake([32]byte{}, 0, attackerPriv)
+	pkt2, _ := BuildInitiatorHandshake(0, 0, attackerPriv)
 	other, _, err := doHandshake(pkt2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer other.session.Close()
 
-	var sid [32]byte
-	copy(sid[:], victim.id)
-	hijack, _ := BuildInitiatorHandshake(sid, 1, attackerPriv)
+	hijack, _ := BuildInitiatorHandshake(victim.id, 1, attackerPriv)
 	if _, _, err := doHandshake(hijack); err == nil {
 		t.Fatal("attacker resumed the victim's session")
 	}
@@ -472,14 +470,14 @@ func TestDialer_ReplayedServerResponse_Rejected(t *testing.T) {
 		sessionConfig:             DefaultConfig(),
 		handshakeTimeout:          time.Second,
 		AllowConnectionResumption: true,
-		sessions:                  make(map[string]*activeSession),
+		sessions:                  make(map[uint64]*activeSession),
 	}
 
 	// 1. Record a genuine server response to some earlier client request.
 	_, oldPriv, _ := ed25519.GenerateKey(rand.Reader)
-	oldReq, _ := BuildInitiatorHandshake([32]byte{}, 0, oldPriv)
+	oldReq, _ := BuildInitiatorHandshake(0, 0, oldPriv)
 	_, serverPriv, _ := ed25519.GenerateKey(rand.Reader)
-	recorded, err := ln.buildResponderHandshake("12345678901234567890123456789012", 0, serverPriv, oldReq[2:])
+	recorded, err := ln.buildResponderHandshake(0x123456789ABCDEF0, 0, serverPriv, oldReq[2:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,7 +493,7 @@ func TestDialer_ReplayedServerResponse_Rejected(t *testing.T) {
 		sOK.Write(recorded)
 	}()
 	// Different request (new random) -> must fail even with the same key.
-	if _, err := initiatorExchange(cOK, time.Second, [32]byte{}, 0, oldPriv); !errors.Is(err, ErrInvalidSignature) {
+	if _, err := initiatorExchange(cOK, time.Second, 0, 0, oldPriv); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("replayed response accepted for a new request, err=%v", err)
 	}
 }

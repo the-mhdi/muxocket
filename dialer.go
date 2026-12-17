@@ -19,6 +19,7 @@ import (
 
 const (
 	DefaultHandshakeTimeout = 5 * time.Second
+	defaultDatagramBufSize  = 2048
 	maxUDPPayload           = 65535
 )
 
@@ -45,13 +46,13 @@ type Dialer struct {
 // dialer is the per-session client state needed for resumption.
 type dialer struct {
 	session            *Session
-	nonce              atomic.Uint32
 	PrivateKey         ed25519.PrivateKey
-	responderPublicKey ed25519.PublicKey
-	sessionID          [32]byte
-	timeout            time.Duration
 	redial             func() (net.Conn, error)
+	timeout            time.Duration
+	sessionID          uint64
 	mu                 sync.Mutex
+	nonce              atomic.Uint32
+	responderPublicKey [ed25519.PublicKeySize]byte
 	resuming           atomic.Bool
 }
 
@@ -104,7 +105,7 @@ func (d *Dialer) dial(conn net.Conn, priv ed25519.PrivateKey) (*Session, *respon
 	tconn := wrapTransport(conn)
 	timeout := d.timeout()
 
-	resp, err := initiatorExchange(tconn, timeout, [32]byte{}, 0, priv)
+	resp, err := initiatorExchange(tconn, timeout, 0, 0, priv)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -117,20 +118,18 @@ func (d *Dialer) dial(conn net.Conn, priv ed25519.PrivateKey) (*Session, *respon
 		return nil, nil, err
 	}
 	if dc, ok := tconn.(*datagramConn); ok {
-		// Pack outgoing frames into datagrams no larger than what the
-		// listener can receive (it advertised MTU-17 as max frame data).
-		dc.setMaxOut(int(sessCfg.MaxFrameDataSize) + 17)
+		dc.setMaxOut(int(sessCfg.MaxFrameDataSize) + FrameHeaderLen)
 	}
 
 	st := &dialer{
-		PrivateKey:         priv,
-		responderPublicKey: append(ed25519.PublicKey(nil), resp.PublicKey...),
-		sessionID:          resp.SessionID,
-		timeout:            timeout,
-		redial:             d.Redial,
+		PrivateKey: priv,
+		sessionID:  resp.SessionID,
+		timeout:    timeout,
+		redial:     d.Redial,
 	}
+	copy(st.responderPublicKey[:], resp.PublicKey)
 
-	sess := NewSessionWithID(tconn, sessCfg, string(resp.SessionID[:]))
+	sess := NewSessionWithID(tconn, sessCfg, resp.SessionID)
 	st.session = sess
 	sess.dialer.Store(st)
 	return sess, resp, nil
@@ -149,7 +148,6 @@ func negotiatedConfig(local *Config, resp *responderHandshakeMessage) (*Config, 
 	if resp.MaxFrameDataLen == 0 || resp.MaxFrameDataLen > MaxAllocSize {
 		return nil, fmt.Errorf("%w: max frame data size %d", ErrInvalidHandshake, resp.MaxFrameDataLen)
 	}
-	// Windows are tracked as int32; reject values that would wrap negative.
 	if resp.InitialStreamWindow == 0 || resp.InitialStreamWindow > math.MaxInt32 ||
 		resp.InitialSessionWindow > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: window sizes", ErrInvalidHandshake)
@@ -160,14 +158,13 @@ func negotiatedConfig(local *Config, resp *responderHandshakeMessage) (*Config, 
 	sessCfg.InitialSessionWindow = resp.InitialSessionWindow
 	sessCfg.MaxFrameDataSize = resp.MaxFrameDataLen
 	sessCfg.Reliability = resp.Reliability
-	// Only keep the session around after a drop if both sides agreed to it.
 	sessCfg.AllowConnectionResumption = local.AllowConnectionResumption && resp.AllowConnectionResumption
 	return &sessCfg, nil
 }
 
 // initiatorExchange sends one initiator handshake and reads/validates the
 // responder's reply. It does not create a session.
-func initiatorExchange(conn net.Conn, timeout time.Duration, sid [32]byte, nonce uint16, priv ed25519.PrivateKey) (*responderHandshakeMessage, error) {
+func initiatorExchange(conn net.Conn, timeout time.Duration, sid uint64, nonce uint16, priv ed25519.PrivateKey) (*responderHandshakeMessage, error) {
 	if timeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(timeout))
 		defer func() { _ = conn.SetDeadline(time.Time{}) }()
@@ -191,7 +188,9 @@ func initiatorExchange(conn net.Conn, timeout time.Duration, sid [32]byte, nonce
 		return nil, fmt.Errorf("invalid responder handshake length: %d", respLen)
 	}
 
-	respBuf := make([]byte, respLen)
+	pbuf := handshakeBuffer.Get().(*[]byte)
+	defer handshakeBuffer.Put(pbuf)
+	respBuf := (*pbuf)[:respLen]
 	if _, err := io.ReadFull(conn, respBuf); err != nil {
 		return nil, err
 	}
@@ -204,23 +203,29 @@ func initiatorExchange(conn net.Conn, timeout time.Duration, sid [32]byte, nonce
 	if resp.ProtocolVersion != PROTOCOL_VERSION {
 		return nil, ErrProtocolVersionMismatch
 	}
+	if resp.SessionID == 0 {
+		return nil, ErrInvalidHandshake
+	}
 	if len(resp.PublicKey) != ed25519.PublicKeySize || len(resp.Signature) != ed25519.SignatureSize {
-		// ed25519.Verify panics on a wrong-sized public key.
 		return nil, ErrMalformedHandshake
 	}
 
-	// The signature must cover our exact request (incl. its fresh random), so
-	// a response captured from an earlier handshake fails here.
-	signedPortion := respBuf[:54+int(resp.publicKeyLen)]
-	if !ed25519.Verify(resp.PublicKey, responderSignedMessage(signedPortion, req[2:]), resp.Signature) {
+	signedPortion := respBuf[:30+int(resp.publicKeyLen)]
+	var signBuf [94]byte
+	if !ed25519.Verify(resp.PublicKey, responderSignedMessage(signBuf[:0], signedPortion, req[2:]), resp.Signature) {
 		return nil, ErrInvalidSignature
 	}
 	if nonce != 0 && resp.Nonce != nonce {
 		return nil, ErrInvalidNonce
 	}
-	if !isZeroID(sid[:]) && resp.SessionID != sid {
+	if sid != 0 && resp.SessionID != sid {
 		return nil, ErrSessionIDMismatch
 	}
+	// Detach PublicKey from pooled handshakeBuffer before returning resp.
+	pubCopy := make([]byte, ed25519.PublicKeySize)
+	copy(pubCopy, resp.PublicKey)
+	resp.PublicKey = pubCopy
+	resp.Signature = nil
 	return resp, nil
 }
 
@@ -236,9 +241,6 @@ func (d *dialer) resume(conn net.Conn) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	// Consume the nonce *before* trying. The listener only requires nonces
-	// to increase, so a failed attempt (e.g. the response got lost after the
-	// server accepted it) can't wedge us on an already-used nonce.
 	next := d.nonce.Add(1)
 	if next > math.MaxUint16 {
 		return ErrNonceExhausted
@@ -249,13 +251,11 @@ func (d *dialer) resume(conn net.Conn) error {
 	if err != nil {
 		return err
 	}
-	// Pin the responder identity learned on the first handshake: otherwise
-	// anyone could answer a resumption with their own key.
-	if !bytes.Equal(resp.PublicKey, d.responderPublicKey) {
+	if !bytes.Equal(resp.PublicKey, d.responderPublicKey[:]) {
 		return ErrServerKeyMismatch
 	}
 	if dc, ok := tconn.(*datagramConn); ok {
-		dc.setMaxOut(int(s.config.MaxFrameDataSize) + 17)
+		dc.setMaxOut(int(s.config.MaxFrameDataSize) + FrameHeaderLen)
 	}
 	if s.isClosed() {
 		return ErrSessionClosed
@@ -265,9 +265,6 @@ func (d *dialer) resume(conn net.Conn) error {
 	return nil
 }
 
-// autoResume is started by Session.handleDisconnect when Dialer.Redial is
-// set. It retries with exponential backoff until the session is resumed,
-// closed, or the grace period runs out.
 func (d *dialer) autoResume() {
 	if !d.resuming.CompareAndSwap(false, true) {
 		return
@@ -303,19 +300,14 @@ func (d *dialer) autoResume() {
 // ============================================================================
 
 // datagramConn turns a connected packet conn (UDP, raw IP, unixgram) into the
-// byte stream Session expects. Reading a UDP socket with a short buffer
-// discards the rest of the datagram, so the old Dial lost data as soon as
-// io.ReadFull asked for the 2-byte handshake length (and every 17-byte frame
-// header afterwards). Here every datagram is read whole and served piecewise.
+// byte stream Session expects. Every datagram is read whole and served piecewise.
 type datagramConn struct {
 	net.Conn
+	readMu  sync.Mutex
+	buf     []byte
+	r, w    int
+	maxOut  atomic.Int32
 	isRawIP bool
-
-	readMu sync.Mutex
-	buf    []byte
-	r, w   int
-
-	maxOut atomic.Int32
 }
 
 func isDatagramNetwork(network string) bool {
@@ -338,7 +330,7 @@ func wrapTransport(conn net.Conn) net.Conn {
 	}
 	dc := &datagramConn{
 		Conn:    conn,
-		buf:     make([]byte, maxUDPPayload),
+		buf:     make([]byte, defaultDatagramBufSize),
 		isRawIP: strings.HasPrefix(la.Network(), "ip"),
 	}
 	dc.maxOut.Store(1500 - 28)
@@ -350,12 +342,25 @@ func (c *datagramConn) setMaxOut(n int) {
 		n = maxUDPPayload
 	}
 	c.maxOut.Store(int32(n))
+
+	need := n + 64 // +64 for maximum raw IPv4 header
+	if need > maxUDPPayload {
+		need = maxUDPPayload
+	}
+	c.readMu.Lock()
+	if need > len(c.buf) {
+		newBuf := make([]byte, need)
+		if c.r < c.w {
+			copied := copy(newBuf, c.buf[c.r:c.w])
+			c.r, c.w = 0, copied
+		} else {
+			c.r, c.w = 0, 0
+		}
+		c.buf = newBuf
+	}
+	c.readMu.Unlock()
 }
 
-// Write sends one datagram. Transient send errors are reported as success:
-// for a datagram transport they are packet loss (ARQ/keepalive deal with
-// it), not a broken connection. Treating them as fatal made every ENOBUFS
-// on a busy raw socket, or a stray ICMP error, tear the transport down.
 func (c *datagramConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
 	if err != nil && isTransientDatagramErr(err) {
@@ -384,7 +389,6 @@ func (c *datagramConn) Read(b []byte) (int, error) {
 		}
 
 		start := 0
-		// Strip raw IPv4 header in-place if delivered by the kernel
 		if c.isRawIP && n >= 20 && (c.buf[0]>>4) == 4 {
 			ihl := int(c.buf[0]&0x0F) * 4
 			if ihl >= 20 && ihl <= n {
@@ -399,10 +403,6 @@ func (c *datagramConn) Read(b []byte) (int, error) {
 	return n, nil
 }
 
-// isTransientDatagramErr reports socket errors that mean "this datagram was
-// lost" rather than "the socket is unusable": queue overflow (ENOBUFS,
-// EAGAIN) and asynchronous ICMP errors that the kernel reports on the next
-// call (ECONNREFUSED, EHOSTUNREACH, ...).
 func isTransientDatagramErr(err error) bool {
 	var errno syscall.Errno
 	if !errors.As(err, &errno) {

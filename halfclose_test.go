@@ -66,10 +66,11 @@ func TestChannel_CloseWrite_HalfClose_Reliable(t *testing.T) {
 	halfCloseRoundTrip(t, s1, s2)
 }
 
-// Data (and FIN) sent before the receiver calls OpenChannel must be delivered,
-// in order, once it does. Non-reliable mode used to drop it silently.
-func TestSession_EarlyFrames_DeliveredOnOpen(t *testing.T) {
-	s1, s2, cleanup := createTCPSessionPair(t)
+// With Reliability enabled, frames sent slightly before the peer calls
+// OpenChannel are dropped initially (no pending buffer in v2) and recovered
+// cleanly via ARQ retransmission once the peer opens the channel.
+func TestSession_Reliable_EarlyFrames_RecoveredViaARQ(t *testing.T) {
+	s1, s2, cleanup := createReliableTCPSessionPair(t)
 	defer cleanup()
 
 	a, _ := s1.OpenChannel("early")
@@ -78,7 +79,7 @@ func TestSession_EarlyFrames_DeliveredOnOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.CloseWrite()
-	time.Sleep(100 * time.Millisecond) // let it all arrive before we open
+	time.Sleep(30 * time.Millisecond) // arrives before s2 opens "early"
 
 	b, _ := s2.OpenChannel("early")
 	got, err := io.ReadAll(b)
@@ -100,7 +101,7 @@ type finDropConn struct {
 func (c *finDropConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.dropped && len(b) == 17 && b[4] == FLG_FIN && binary.BigEndian.Uint32(b[0:4]) == 0 {
+	if !c.dropped && len(b) == FrameHeaderLen && b[12] == FLG_FIN && binary.BigEndian.Uint32(b[0:4]) == 0 {
 		c.dropped = true
 		return len(b), nil
 	}

@@ -36,7 +36,7 @@ type Channel struct {
 	readMu    sync.Mutex
 	writeMu   sync.Mutex
 
-	flow *StreamFlow
+	flow StreamFlow
 
 	closeOnce sync.Once
 	closeChan chan struct{}
@@ -53,18 +53,19 @@ type Channel struct {
 	writeOnce    sync.Once
 	finalizeOnce sync.Once
 	done         chan struct{}
-	feedMu       sync.Mutex
 
 	// Reliability Engine (ARQ & In-Order Reassembly)
-	writeOffset uint64
-	readOffset  uint64
-	unackedMu   sync.Mutex
-	unacked     []*unackedFrame
-	reorderMu   sync.Mutex
-	reorderMap  map[uint64]*reorderFrame
-	finOffset   uint64
-	hasFin      bool
-	inARQ       bool
+	writeOffset  uint64
+	readOffset   uint64
+	unackedMu    sync.Mutex
+	unacked      []*unackedFrame
+	reorderMu    sync.Mutex
+	reorderMap   map[uint64]*reorderFrame
+	finOffset    uint64
+	reorderPeak  int
+	hasFin       bool
+	inARQ        bool
+	relCleaned   bool
 
 	// Coalesced ACK state
 	ackOffset      atomic.Uint64
@@ -79,16 +80,14 @@ func (c *Channel) maxReorderBytes() uint64 {
 
 func newChannel(id uint32, session *Session) *Channel {
 	ch := &Channel{
-		id:         id,
-		session:    session,
-		ring:       NewBufferRing(8),
-		notify:     make(chan struct{}, 1),
-		closeChan:  make(chan struct{}),
-		done:       make(chan struct{}),
-		reorderMap: make(map[uint64]*reorderFrame),
+		id:        id,
+		session:   session,
+		ring:      NewBufferRing(MinChunkCap),
+		notify:    make(chan struct{}, 1),
+		closeChan: make(chan struct{}),
+		done:      make(chan struct{}),
 	}
-	ch.closed.Store(false)
-	ch.flow = NewStreamFlow(id, int32(session.config.InitialStreamWindow), ch, session)
+	ch.flow.init(int32(session.config.InitialStreamWindow), ch)
 
 	if session.config.Reliability {
 		session.ensureARQ()
@@ -152,9 +151,10 @@ func (c *Channel) queueDataLocked(pBuf *[]byte, sz int32) error {
 		offset: currOffset,
 	}
 
+	var uf *unackedFrame
 	if c.session.config.Reliability {
-		uf := newUnackedFrame(pBuf, currOffset, uint32(sz), false, 2)
-		frame.ack = uf
+		uf = newUnackedFrame(pBuf, currOffset, uint32(sz), false, 2)
+		frame.meta = uf
 		c.unackedMu.Lock()
 		c.unacked = append(c.unacked, uf)
 		if !c.inARQ {
@@ -165,8 +165,8 @@ func (c *Channel) queueDataLocked(pBuf *[]byte, sz int32) error {
 	}
 
 	if err := c.session.writeDataFrame(frame); err != nil {
-		if frame.ack != nil {
-			frame.ack.release()
+		if uf != nil {
+			uf.release()
 		} else {
 			_ = defaultAllocator.Put(pBuf)
 		}
@@ -331,12 +331,6 @@ func (c *Channel) ReadFrom(r io.Reader) (int64, error) {
 	}
 }
 
-// sendFromRead sends (*pBuf)[:n]. Normally the buffer itself becomes the
-// frame payload (no copy). It is copied instead when the send window only
-// allows part of it, or, with Reliability, when the read was small: an ARQ
-// frame keeps its buffer until acknowledged, and pinning a full-frame slab for
-// every tiny read would multiply memory use far beyond the window.
-// keep reports whether the caller still owns pBuf.
 func (c *Channel) sendFromRead(pBuf *[]byte, n int) (sent int, keep bool, err error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -464,8 +458,8 @@ func (c *Channel) cumulativeAckLocked() uint64 {
 }
 
 func (c *Channel) creditSession(n uint32) {
-	if f := c.session.flow; f != nil && f.enabled && n > 0 {
-		f.OnRead(int32(n))
+	if c.session.flow.enabled && n > 0 {
+		c.session.flow.OnRead(int32(n))
 	}
 }
 
@@ -479,9 +473,9 @@ func (c *Channel) sendAck(cumulativeOffset uint64) {
 		return
 	}
 	frame := writeFrame{
-		flag:  FLG_ACK,
-		chID:  c.id,
-		ackCh: c,
+		flag: FLG_ACK,
+		chID: c.id,
+		meta: c,
 	}
 	if !c.session.writeControlFrameNonBlocking(frame) {
 		c.ackPending.Store(false)
@@ -606,7 +600,7 @@ func (c *Channel) sendRetransmissions(due []*unackedFrame) {
 			pBuf:   f.pBuf,
 			length: f.length,
 			offset: f.offset,
-			ack:    f,
+			meta:   f,
 		}
 		if err := c.session.writeDataFrame(frame); err != nil {
 			for _, g := range due[i:] {
@@ -671,7 +665,7 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 
 	c.reorderMu.Lock()
 	switch {
-	case c.reorderMap == nil:
+	case c.relCleaned:
 		if head != nil {
 			_ = defaultAllocator.Put(head)
 		}
@@ -703,14 +697,13 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 			*nextFrame = reorderFrame{}
 			reorderPool.Put(nextFrame)
 		}
+		if len(c.reorderMap) == 0 && c.reorderPeak > 16 {
+			c.reorderMap = nil
+			c.reorderPeak = 0
+		}
 
 		shouldClose = c.hasFin && c.readOffset >= c.finOffset
 		ackRatio := c.session.config.StreamingAckRatio
-		// ACK immediately if:
-		// 1. Channel is closing (FIN reached)
-		// 2. AckRatio <= 1
-		// 3. We hit the N-packet threshold
-		// 4. Single frame is large (>= MaxFrameDataSize), preventing lockstep stalls
 		if shouldClose || ackRatio <= 1 || c.inOrderPackets.Add(1)%ackRatio == 0 || (length >= c.session.config.MaxFrameDataSize && c.session.config.ImmediateACKForLargePackets) {
 			c.sendAck(c.cumulativeAckLocked())
 		} else {
@@ -722,15 +715,21 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 			if head != nil {
 				_ = defaultAllocator.Put(head)
 			}
-		} else if _, exists := c.reorderMap[offset]; !exists {
-			rf := reorderPool.Get().(*reorderFrame)
-			rf.payload = payload
-			rf.head = head
-			rf.offset = offset
-			rf.length = length
-			c.reorderMap[offset] = rf
 		} else {
-			if head != nil {
+			if c.reorderMap == nil {
+				c.reorderMap = make(map[uint64]*reorderFrame)
+			}
+			if _, exists := c.reorderMap[offset]; !exists {
+				rf := reorderPool.Get().(*reorderFrame)
+				rf.payload = payload
+				rf.head = head
+				rf.offset = offset
+				rf.length = length
+				c.reorderMap[offset] = rf
+				if len(c.reorderMap) > c.reorderPeak {
+					c.reorderPeak = len(c.reorderMap)
+				}
+			} else if head != nil {
 				_ = defaultAllocator.Put(head)
 			}
 		}
@@ -784,15 +783,22 @@ func (c *Channel) closeWrite() {
 	})
 }
 
+func (c *Channel) writeFinFallback(frame writeFrame, uf *unackedFrame) {
+	if c.session.writeDataFrame(frame) != nil && uf != nil {
+		uf.release()
+	}
+}
+
 func (c *Channel) sendFinLocked() {
 	frame := writeFrame{
 		flag:   FLG_FIN,
 		chID:   c.id,
 		offset: atomic.LoadUint64(&c.writeOffset),
 	}
+	var uf *unackedFrame
 	if c.session.config.Reliability {
-		uf := newUnackedFrame(nil, frame.offset, 0, true, 2)
-		frame.ack = uf
+		uf = newUnackedFrame(nil, frame.offset, 0, true, 2)
+		frame.meta = uf
 		c.unackedMu.Lock()
 		c.unacked = append(c.unacked, uf)
 		if !c.inARQ {
@@ -803,11 +809,7 @@ func (c *Channel) sendFinLocked() {
 	}
 	c.finQueued.Store(true)
 	if !c.session.writeDataFrameNonBlocking(frame) {
-		go func() {
-			if c.session.writeDataFrame(frame) != nil && frame.ack != nil {
-				frame.ack.release()
-			}
-		}()
+		go c.writeFinFallback(frame, uf)
 	}
 }
 
@@ -925,6 +927,7 @@ func (c *Channel) cleanupReliability() {
 	}
 
 	c.reorderMu.Lock()
+	c.relCleaned = true
 	for _, f := range c.reorderMap {
 		if f.head != nil {
 			defaultAllocator.Put(f.head)
@@ -934,6 +937,7 @@ func (c *Channel) cleanupReliability() {
 		reorderPool.Put(f)
 	}
 	c.reorderMap = nil
+	c.reorderPeak = 0
 	c.reorderMu.Unlock()
 }
 
@@ -958,7 +962,7 @@ func (c *Channel) drainRing() {
 			}
 		}
 
-		if discardedBytes > 0 && c.session.flow != nil && c.session.flow.enabled {
+		if discardedBytes > 0 && c.session.flow.enabled {
 			c.session.flow.OnRead(discardedBytes)
 		}
 		c.ring.Close()
@@ -967,7 +971,7 @@ func (c *Channel) drainRing() {
 
 func (c *Channel) handleFinReliable(finOffset uint64) {
 	c.reorderMu.Lock()
-	if c.reorderMap == nil {
+	if c.relCleaned {
 		c.reorderMu.Unlock()
 		return
 	}

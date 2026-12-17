@@ -152,22 +152,14 @@ func TestLeaks_ReliableChannelChurn(t *testing.T) {
 	// 1. Check Internal Structure Leaks
 	s1.channelsMu.RLock()
 	ch1Count := len(s1.channels)
-	pending1Count := len(s1.pending)
-	pending1Bytes := s1.pendingBytes
 	s1.channelsMu.RUnlock()
 
 	s2.channelsMu.RLock()
 	ch2Count := len(s2.channels)
-	pending2Count := len(s2.pending)
-	pending2Bytes := s2.pendingBytes
 	s2.channelsMu.RUnlock()
 
 	if ch1Count != 0 || ch2Count != 0 {
 		t.Errorf("LEAK: Channels map lingering: s1=%d, s2=%d", ch1Count, ch2Count)
-	}
-	if pending1Count != 0 || pending2Count != 0 || pending1Bytes != 0 || pending2Bytes != 0 {
-		t.Errorf("LEAK: Pending stash lingering: s1=(%d queues, %d B), s2=(%d queues, %d B)",
-			pending1Count, pending1Bytes, pending2Count, pending2Bytes)
 	}
 
 	// 2. Check ARQ Set Leaks

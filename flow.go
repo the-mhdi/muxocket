@@ -12,21 +12,16 @@ const (
 )
 
 type StreamFlow struct {
-	chID        uint32
 	channel     *Channel
-	session     *Session
+	winNotify   chan struct{}
 	sendCredits atomic.Int32
 	consumed    atomic.Int32
 	threshold   int32
-	updating    atomic.Uint32
-	winNotify   chan struct{}
-
-	// Coalescing state:
-	updPending atomic.Bool
-	unflushed  atomic.Int32
+	unflushed   atomic.Int32
+	updPending  atomic.Bool
 }
 
-func NewStreamFlow(chID uint32, initialWindow int32, ch *Channel, s *Session) *StreamFlow {
+func (sf *StreamFlow) init(initialWindow int32, ch *Channel) {
 	if initialWindow <= 0 {
 		initialWindow = int32(DefaultInitialStreamWindow)
 	}
@@ -36,28 +31,25 @@ func NewStreamFlow(chID uint32, initialWindow int32, ch *Channel, s *Session) *S
 		thresh = 1
 	}
 
-	sf := &StreamFlow{
-		chID:      chID,
-		channel:   ch,
-		session:   s,
-		threshold: thresh,
-		winNotify: make(chan struct{}, 1),
-	}
+	sf.channel = ch
+	sf.threshold = thresh
+	sf.winNotify = make(chan struct{}, 1)
 	sf.sendCredits.Store(initialWindow)
-	return sf
 }
 
 func (sf *StreamFlow) AcquireCredits(desired int32) (int32, error) {
+	ch := sf.channel
+	sess := ch.session
 	for {
 		// Fast exit if channel or session was closed
-		if sf.channel.closed.Load() || sf.channel.writeClosed.Load() || sf.session.isClosed() {
+		if ch.closed.Load() || ch.writeClosed.Load() || sess.isClosed() {
 			return 0, io.ErrClosedPipe
 		}
 
 		cAvail := sf.sendCredits.Load()
 		sAvail := int32(1 << 30)
-		if sf.session.flow != nil && sf.session.flow.enabled {
-			sAvail = sf.session.flow.sendCredits.Load()
+		if sess.flow.enabled {
+			sAvail = sess.flow.sendCredits.Load()
 		}
 
 		avail := cAvail
@@ -67,15 +59,15 @@ func (sf *StreamFlow) AcquireCredits(desired int32) (int32, error) {
 
 		if avail <= 0 {
 			// Double check under race before sleeping
-			if sf.channel.closed.Load() || sf.session.isClosed() {
+			if ch.closed.Load() || sess.isClosed() {
 				return 0, io.ErrClosedPipe
 			}
 
 			// Block writer until WINDOW_UPDATE arrives, channel closes, or session dies
 			select {
-			case <-sf.session.die:
+			case <-sess.die:
 				return 0, ErrSessionClosed
-			case <-sf.channel.closeChan: // Instantly unblocks when Channel.Close() is called!
+			case <-ch.closeChan: // Instantly unblocks when Channel.Close() is called!
 				return 0, io.ErrClosedPipe
 			case <-sf.winNotify:
 				continue
@@ -88,16 +80,16 @@ func (sf *StreamFlow) AcquireCredits(desired int32) (int32, error) {
 		}
 
 		// Deduct from session flow first
-		if sf.session.flow != nil && sf.session.flow.enabled {
-			if !sf.session.flow.TryDeduct(take) {
+		if sess.flow.enabled {
+			if !sess.flow.TryDeduct(take) {
 				continue
 			}
 		}
 
 		// Deduct from stream flow
 		if !sf.TryDeduct(take) {
-			if sf.session.flow != nil && sf.session.flow.enabled {
-				sf.session.flow.Refund(take)
+			if sess.flow.enabled {
+				sess.flow.Refund(take)
 			}
 			continue
 		}
@@ -124,8 +116,8 @@ func (sf *StreamFlow) Refund(n int32) {
 	}
 	sf.sendCredits.Add(n)
 	sf.WakeWriter()
-	if sf.session.flow != nil && sf.session.flow.enabled {
-		sf.session.flow.Refund(n)
+	if sf.channel.session.flow.enabled {
+		sf.channel.session.flow.Refund(n)
 	}
 }
 
@@ -154,8 +146,8 @@ func (sf *StreamFlow) OnRead(n int) {
 		sf.flushUpdate()
 	}
 
-	if sf.session.flow != nil && sf.session.flow.enabled {
-		sf.session.flow.OnRead(n32)
+	if sf.channel.session.flow.enabled {
+		sf.channel.session.flow.OnRead(n32)
 	}
 }
 
@@ -174,12 +166,12 @@ func (sf *StreamFlow) flushUpdate() {
 	}
 
 	frame := writeFrame{
-		flag:       FLG_UPD,
-		chID:       sf.chID,
-		streamFlow: sf,
+		flag: FLG_UPD,
+		chID: sf.channel.id,
+		meta: sf,
 	}
 
-	if !sf.session.writeControlFrameNonBlocking(frame) {
+	if !sf.channel.session.writeControlFrameNonBlocking(frame) {
 		sf.updPending.Store(false)
 	}
 }
@@ -189,17 +181,16 @@ type SessionFlow struct {
 	sendCredits atomic.Int32
 	consumed    atomic.Int32
 	threshold   int32
-	updating    atomic.Uint32
+	unflushed   atomic.Int32
+	updPending  atomic.Bool
 	enabled     bool
-
-	// Coalescing state:
-	updPending atomic.Bool
-	unflushed  atomic.Int32
 }
 
-func NewSessionFlow(initialWindow int32, s *Session) *SessionFlow {
+func (sf *SessionFlow) init(initialWindow int32, s *Session) {
+	sf.session = s
 	if initialWindow <= 0 {
-		return &SessionFlow{session: s, enabled: false}
+		sf.enabled = false
+		return
 	}
 
 	thresh := initialWindow / int32(DefaultWindowUpdateRatio)
@@ -207,13 +198,9 @@ func NewSessionFlow(initialWindow int32, s *Session) *SessionFlow {
 		thresh = 1
 	}
 
-	sf := &SessionFlow{
-		session:   s,
-		threshold: thresh,
-		enabled:   true,
-	}
+	sf.threshold = thresh
+	sf.enabled = true
 	sf.sendCredits.Store(initialWindow)
-	return sf
 }
 
 func (sf *SessionFlow) TryDeduct(n int32) bool {
@@ -262,9 +249,9 @@ func (sf *SessionFlow) flushUpdate() {
 	}
 
 	frame := writeFrame{
-		flag:        FLG_UPD,
-		chID:        0,
-		sessionFlow: sf,
+		flag: FLG_UPD,
+		chID: 0,
+		meta: sf,
 	}
 
 	if !sf.session.writeControlFrameNonBlocking(frame) {

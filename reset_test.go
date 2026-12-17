@@ -99,24 +99,25 @@ func TestChannel_Close_IdlePeerFinalizes(t *testing.T) {
 	}
 }
 
-// RST arriving before the peer has opened the channel is stashed and applied
-// on OpenChannel.
-func TestChannel_Reset_BeforeOpen(t *testing.T) {
+// In v2 (no pending channels), an RST arriving before the peer opens the
+// channel is dropped and does not poison a subsequent OpenChannel.
+func TestChannel_Reset_BeforeOpen_Ignored(t *testing.T) {
 	s1, s2 := createSessionPair(t)
 	defer s1.Close()
 	defer s2.Close()
+	id, _ := stringToUint32("early")
+	s1.sendReset(id, 0)
+	time.Sleep(30 * time.Millisecond)
+
 	a, _ := s1.OpenChannel("early")
-	a.Write([]byte("data"))
-	time.Sleep(10 * time.Millisecond)
-	a.Close()
-	time.Sleep(50 * time.Millisecond)
 	b, _ := s2.OpenChannel("early")
-	got, err := io.ReadAll(b)
-	if err != nil || string(got) != "data" {
-		t.Fatalf("got %q %v", got, err)
+	go a.Write([]byte("ok"))
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(b, buf); err != nil || string(buf) != "ok" {
+		t.Fatalf("got %q %v", buf, err)
 	}
-	waitDone(t, b, 3*time.Second, "late opener")
-	waitDone(t, a, 3*time.Second, "closer")
+	a.Close()
+	b.Close()
 }
 
 // A peer that ignores the RST (black hole) is cut off by ChannelCloseTimeout.

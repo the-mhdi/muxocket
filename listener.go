@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,13 +35,14 @@ var (
 )
 
 const (
-	// Minimum sizes
-	MinInitiatorHandshakeLen = 165
+	// Wire sizes (v2 uses 8-byte uint64 SessionID)
+	MinInitiatorHandshakeLen = 141
 	MaxHandshakeLen          = 512
-	ResponderPayloadLen      = 151
+	ResponderPayloadLen      = 127
 )
 
-// Listener implements net.Listener interface for both stream (TCP) and packet (UDP/IP) transports
+// Listener implements net.Listener-like session acceptance for both stream (TCP/Unix)
+// and packet (UDP/Raw IP) transports.
 type Listener struct {
 	ln      net.Listener
 	pconn   net.PacketConn // Set if created via ListenPacket
@@ -51,19 +51,18 @@ type Listener struct {
 	sessionConfig *Config
 
 	handshakeTimeout          time.Duration
-	AllowConnectionResumption bool
 	ConnectionResumeTimeout   time.Duration
+	AllowConnectionResumption bool
 	TransparentResumption     bool
 
-	sessions map[string]*activeSession
 	mu       sync.RWMutex
+	sessions map[uint64]*activeSession
 
-	// Datagram / PacketConn Management
-	peerMu       sync.RWMutex
-	peerConns    map[string]*packetSubConn
-	peerUDPConns map[netip.AddrPort]*packetSubConn // 0-alloc lookup for UDP
-	peerIPConns  map[netip.Addr]*packetSubConn     // 0-alloc lookup for Raw IP
-	acceptChan   chan *Session
+	// Datagram / PacketConn Management (bridged strictly by SessionID)
+	peerMu    sync.RWMutex
+	peerConns map[uint64]*packetSubConn
+
+	acceptChan chan *Session
 
 	mtu int
 
@@ -77,15 +76,14 @@ type Listener struct {
 }
 
 type activeSession struct {
-	id                  string
+	id                  uint64
 	session             *Session
 	nonce               atomic.Uint32
-	initiatorPublicKey  ed25519.PublicKey
-	responderPrivateKey ed25519.PrivateKey
-	mu                  sync.RWMutex
+	initiatorPublicKey  [ed25519.PublicKeySize]byte
+	responderPrivateKey [ed25519.PrivateKeySize]byte
 }
 
-// Listen creates a stream-oriented listener (TCP, Unix domain sockets)
+// Listen creates a stream-oriented listener (TCP, Unix domain sockets).
 func Listen(listener net.Listener, config *Config) (*Listener, error) {
 	if config == nil {
 		config = DefaultConfig()
@@ -97,7 +95,7 @@ func Listen(listener net.Listener, config *Config) (*Listener, error) {
 		handshakeTimeout:          10 * time.Second,
 		AllowConnectionResumption: true,
 		ConnectionResumeTimeout:   config.ConnectionResumeTimeout,
-		sessions:                  make(map[string]*activeSession),
+		sessions:                  make(map[uint64]*activeSession),
 		acceptChan:                make(chan *Session, 64),
 		acceptDone:                make(chan struct{}),
 		die:                       make(chan struct{}),
@@ -110,8 +108,6 @@ func (ln *Listener) Close() error {
 			close(ln.die)
 		})
 
-		// Collect under the lock, close outside it: Session.Close runs the
-		// close hook which takes ln.mu (and packetSubConn.Close takes peerMu).
 		ln.mu.Lock()
 		toClose := make([]*Session, 0, len(ln.sessions))
 		for id, sess := range ln.sessions {
@@ -125,9 +121,9 @@ func (ln *Listener) Close() error {
 
 		ln.peerMu.Lock()
 		subs := make([]*packetSubConn, 0, len(ln.peerConns))
-		for addr, sub := range ln.peerConns {
+		for sid, sub := range ln.peerConns {
 			subs = append(subs, sub)
-			delete(ln.peerConns, addr)
+			delete(ln.peerConns, sid)
 		}
 		ln.peerMu.Unlock()
 		for _, sub := range subs {
@@ -150,11 +146,6 @@ func (ln *Listener) Addr() net.Addr {
 }
 
 // Accept returns the next established session.
-//
-// Stream listeners now perform handshakes concurrently in per-connection
-// goroutines. Previously the handshake ran inline in Accept, so one slow or
-// malicious client (holding the 5s handshake timeout) blocked every other
-// client from connecting (head-of-line blocking / trivial DoS).
 func (ln *Listener) Accept() (*Session, error) {
 	if ln.pconn == nil {
 		ln.acceptOnce.Do(func() { go ln.streamAcceptLoop() })
@@ -205,6 +196,10 @@ func (ln *Listener) handleIncomingStreamConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
+	if ln.closed.Load() {
+		_ = activeSess.session.Close()
+		return
+	}
 	if isResumed && ln.TransparentResumption {
 		return
 	}
@@ -213,6 +208,94 @@ func (ln *Listener) handleIncomingStreamConn(conn net.Conn) {
 		_ = activeSess.session.Close()
 	case ln.acceptChan <- activeSess.session:
 	}
+}
+
+func (ln *Listener) verifyHandshakePayload(payload []byte) (*initiatorHandshakeMessage, *activeSession, bool, error) {
+	parsedMsg, err := parseInitiatorHandshakeMessage(payload)
+	if err != nil {
+		return nil, nil, false, err
+	}
+
+	if parsedMsg.ProtocolVersion != PROTOCOL_VERSION {
+		return nil, nil, false, ErrProtocolVersionMismatch
+	}
+
+	signedData := payload[:44+int(parsedMsg.publicKeyLen)]
+
+	// 1. Session Resumption Flow
+	if parsedMsg.SessionID != 0 {
+		if !ln.AllowConnectionResumption {
+			return nil, nil, false, ErrResumptionDisabled
+		}
+
+		session, exists := ln.getSession(parsedMsg.SessionID)
+		if !exists {
+			return nil, nil, false, ErrSessionNotFound
+		}
+
+		if uint32(parsedMsg.Nonce) <= session.nonce.Load() || parsedMsg.Nonce == 0 {
+			return nil, nil, false, ErrInvalidNonce
+		}
+
+		if len(parsedMsg.PublicKey) != ed25519.PublicKeySize || !bytes.Equal(parsedMsg.PublicKey, session.initiatorPublicKey[:]) {
+			return nil, nil, false, errors.New("invalid public key for session resumption")
+		}
+
+		if !ed25519.Verify(session.initiatorPublicKey[:], signedData, parsedMsg.Signature) {
+			return nil, nil, false, ErrInvalidSignature
+		}
+
+		for {
+			cur := session.nonce.Load()
+			if uint32(parsedMsg.Nonce) <= cur {
+				return nil, nil, false, ErrInvalidNonce
+			}
+			if session.nonce.CompareAndSwap(cur, uint32(parsedMsg.Nonce)) {
+				break
+			}
+		}
+
+		return parsedMsg, session, true, nil
+	}
+
+	// 2. Fresh Session Flow
+	if parsedMsg.Nonce != 0 {
+		return nil, nil, false, errors.New("invalid nonce for new session: must be 0")
+	}
+
+	if len(parsedMsg.PublicKey) != ed25519.PublicKeySize {
+		return nil, nil, false, errors.New("invalid public key size: expected 32-byte Ed25519 key")
+	}
+
+	if !ed25519.Verify(parsedMsg.PublicKey, signedData, parsedMsg.Signature) {
+		return nil, nil, false, ErrInvalidSignature
+	}
+
+	return parsedMsg, nil, false, nil
+}
+
+func (ln *Listener) nextSessionID() uint64 {
+	for {
+		sid := genSessID()
+		ln.mu.RLock()
+		_, exists := ln.sessions[sid]
+		ln.mu.RUnlock()
+		if !exists {
+			return sid
+		}
+	}
+}
+
+func (ln *Listener) newActiveSession(sid uint64, s *Session, pubKey []byte, priv ed25519.PrivateKey) *activeSession {
+	activeSess := &activeSession{
+		id:      sid,
+		session: s,
+	}
+	copy(activeSess.initiatorPublicKey[:], pubKey)
+	copy(activeSess.responderPrivateKey[:], priv)
+	ln.saveSession(sid, activeSess)
+	s.addCloseHook(func() { ln.forgetSession(sid, activeSess) })
+	return activeSess
 }
 
 func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
@@ -240,87 +323,24 @@ func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
 		return nil, false, err
 	}
 
-	parsedMsg, err := parseInitiatorHandshakeMessage(buf[:length])
+	parsedMsg, session, isResumption, err := ln.verifyHandshakePayload(buf[:length])
 	if err != nil {
 		return nil, false, err
 	}
 
-	if parsedMsg.ProtocolVersion != PROTOCOL_VERSION {
-		return nil, false, ErrProtocolVersionMismatch
-	}
-
-	signedData := buf[:68+int(parsedMsg.publicKeyLen)]
-	isResumption := !isZeroID(parsedMsg.SessionID[:])
-
-	// =========================================================================
-	// 1. Session Resumption Flow (Supports IP/Port Connection Migration)
-	// =========================================================================
 	if isResumption {
-		if !ln.AllowConnectionResumption {
-			return nil, false, ErrResumptionDisabled
-		}
-
-		session, exists := ln.getSession(parsedMsg.SessionID[:])
-		if !exists {
-			return nil, false, ErrSessionNotFound
-		}
-
-		// Nonces must be strictly increasing (anti-replay). Requiring exactly
-		// last+1 made resumption fragile: if our response was lost after we
-		// bumped the nonce, the client could never resume again.
-		if uint32(parsedMsg.Nonce) <= session.nonce.Load() || parsedMsg.Nonce == 0 {
-			return nil, false, ErrInvalidNonce
-		}
-
-		if len(parsedMsg.PublicKey) != ed25519.PublicKeySize || !bytes.Equal(parsedMsg.PublicKey, session.initiatorPublicKey) {
-			return nil, false, errors.New("invalid public key for session resumption")
-		}
-
-		if !ed25519.Verify(session.initiatorPublicKey, signedData, parsedMsg.Signature) {
-			return nil, false, ErrInvalidSignature
-		}
-
-		// CAS loop so two concurrent resumptions can't both win with the same
-		// nonce (Load+Store was racy).
-		for {
-			cur := session.nonce.Load()
-			if uint32(parsedMsg.Nonce) <= cur {
-				return nil, false, ErrInvalidNonce
-			}
-			if session.nonce.CompareAndSwap(cur, uint32(parsedMsg.Nonce)) {
-				break
-			}
-		}
-
-		res, err := ln.buildResponderHandshake(session.id, parsedMsg.Nonce, session.responderPrivateKey, buf[:length])
+		res, err := ln.buildResponderHandshake(session.id, parsedMsg.Nonce, session.responderPrivateKey[:], buf[:length])
 		if err != nil {
 			return nil, false, err
 		}
-
 		if _, err := conn.Write(res); err != nil {
 			return nil, false, err
 		}
-
 		ln.resumeSession(session, conn)
 		return session, true, nil
 	}
 
-	// =========================================================================
-	// 2. Fresh Session Flow
-	// =========================================================================
-	if parsedMsg.Nonce != 0 {
-		return nil, false, errors.New("invalid nonce for new session: must be 0")
-	}
-
-	if len(parsedMsg.PublicKey) != ed25519.PublicKeySize {
-		return nil, false, errors.New("invalid public key size: expected 32-byte Ed25519 key")
-	}
-
-	if !ed25519.Verify(parsedMsg.PublicKey, signedData, parsedMsg.Signature) {
-		return nil, false, ErrInvalidSignature
-	}
-
-	sid := genSessID(32)
+	sid := ln.nextSessionID()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, false, err
@@ -336,32 +356,15 @@ func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
 	}
 
 	s := NewSessionWithID(conn, ln.sessionConfig, sid)
-
-	activeSess := &activeSession{
-		id:      sid,
-		session: s,
-		// MUST copy: parsedMsg.PublicKey aliases the pooled handshake buffer.
-		// Storing the alias meant the next handshake that reused the buffer
-		// overwrote this session's stored key with *its own* key - so an
-		// attacker's resumption attempt compared its key against itself and
-		// passed, i.e. full session hijack.
-		initiatorPublicKey:  append(ed25519.PublicKey(nil), parsedMsg.PublicKey...),
-		responderPrivateKey: priv,
-	}
-	activeSess.nonce.Store(0)
-
-	ln.saveSession(sid, activeSess)
-	// Without this, every session ever accepted stayed in ln.sessions forever
-	// (getSession merely hid closed ones): unbounded memory growth.
-	s.addCloseHook(func() { ln.forgetSession(sid, activeSess) })
+	activeSess := ln.newActiveSession(sid, s, parsedMsg.PublicKey, priv)
 	return activeSess, false, nil
 }
 
 func (ln *Listener) buildResponderHandshake(
-	sid string,
+	sid uint64,
 	nonce uint16,
 	priv ed25519.PrivateKey,
-	initiatorPayload []byte, // the exact request bytes (without length prefix) being answered
+	initiatorPayload []byte,
 ) ([]byte, error) {
 	cfg := ln.sessionConfig
 	if cfg == nil {
@@ -369,53 +372,46 @@ func (ln *Listener) buildResponderHandshake(
 	}
 
 	pub := priv.Public().(ed25519.PublicKey)
-	signedLen := 1 + 32 + 2 + 4 + 4 + 4 + 4 + 1 + 1 + 1 + len(pub)
-	totalPayloadLen := signedLen + 1 + ed25519.SignatureSize
-
-	payload := make([]byte, totalPayloadLen)
-
-	payload[0] = PROTOCOL_VERSION
-	copy(payload[1:33], sid)
-	binary.BigEndian.PutUint16(payload[33:35], nonce)
-	binary.BigEndian.PutUint32(payload[35:39], cfg.InitialStreamWindow)
-	binary.BigEndian.PutUint32(payload[39:43], cfg.InitialSessionWindow)
-	binary.BigEndian.PutUint32(payload[43:47], DefaultWindowUpdateRatio)
-	binary.BigEndian.PutUint32(payload[47:51], cfg.MaxFrameDataSize)
-
-	if cfg.Reliability {
-		payload[51] = 1
-	}
-
-	if ln.AllowConnectionResumption {
-		payload[52] = 1
-	}
-
-	payload[53] = byte(len(pub))
-	copy(payload[54:86], pub)
-
-	sig := ed25519.Sign(priv, responderSignedMessage(payload[:signedLen], initiatorPayload))
-	payload[signedLen] = byte(len(sig))
-	copy(payload[signedLen+1:], sig)
+	signedLen := 1 + 8 + 2 + 4 + 4 + 4 + 4 + 1 + 1 + 1 + len(pub) // 62 bytes
+	totalPayloadLen := signedLen + 1 + ed25519.SignatureSize      // 127 bytes
 
 	packet := make([]byte, 2+totalPayloadLen)
 	binary.BigEndian.PutUint16(packet[0:2], uint16(totalPayloadLen))
-	copy(packet[2:], payload)
+	payload := packet[2:]
+
+	payload[0] = PROTOCOL_VERSION
+	binary.BigEndian.PutUint64(payload[1:9], sid)
+	binary.BigEndian.PutUint16(payload[9:11], nonce)
+	binary.BigEndian.PutUint32(payload[11:15], cfg.InitialStreamWindow)
+	binary.BigEndian.PutUint32(payload[15:19], cfg.InitialSessionWindow)
+	binary.BigEndian.PutUint32(payload[19:23], DefaultWindowUpdateRatio)
+	binary.BigEndian.PutUint32(payload[23:27], cfg.MaxFrameDataSize)
+
+	if cfg.Reliability {
+		payload[27] = 1
+	}
+	if ln.AllowConnectionResumption {
+		payload[28] = 1
+	}
+
+	payload[29] = byte(len(pub))
+	copy(payload[30:30+len(pub)], pub)
+
+	var signBuf [94]byte // 62 + 32 (sha256.Size) on stack for standard Ed25519
+	signedMsg := responderSignedMessage(signBuf[:0], payload[:signedLen], initiatorPayload)
+	sig := ed25519.Sign(priv, signedMsg)
+	payload[signedLen] = byte(len(sig))
+	copy(payload[signedLen+1:], sig)
 
 	return packet, nil
 }
 
-// responderSignedMessage is what the responder signs: its own handshake
-// fields followed by a domain-separated SHA-256 of the initiator's request.
-// The request contains a fresh 32-byte random value, so a recorded response
-// verifies only against the request it originally answered and can't be
-// replayed to another (or a later) client handshake. Wire format is unchanged.
-func responderSignedMessage(responderFields, initiatorPayload []byte) []byte {
+func responderSignedMessage(dst, responderFields, initiatorPayload []byte) []byte {
 	h := sha256.New()
 	h.Write([]byte(transcriptLabel))
 	h.Write(initiatorPayload)
-	msg := make([]byte, 0, len(responderFields)+sha256.Size)
-	msg = append(msg, responderFields...)
-	return h.Sum(msg)
+	dst = append(dst, responderFields...)
+	return h.Sum(dst)
 }
 
 const transcriptLabel = "muxocket/v2 responder transcript\x00"
@@ -424,53 +420,43 @@ func (ln *Listener) resumeSession(session *activeSession, conn io.ReadWriteClose
 	session.session.alterConnection(conn)
 }
 
-func isZeroID(id []byte) bool {
-	for _, b := range id {
-		if b != 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func (ln *Listener) getSession(ID []byte) (*activeSession, bool) {
+func (ln *Listener) getSession(id uint64) (*activeSession, bool) {
 	ln.mu.RLock()
 	defer ln.mu.RUnlock()
 
-	s, exists := ln.sessions[string(ID)]
+	s, exists := ln.sessions[id]
 	if exists && s.session.isClosed() {
 		return nil, false
 	}
 	return s, exists
 }
 
-func (ln *Listener) saveSession(ID string, s *activeSession) {
+func (ln *Listener) saveSession(id uint64, s *activeSession) {
 	ln.mu.Lock()
 	defer ln.mu.Unlock()
 	if ln.sessions == nil {
-		ln.sessions = make(map[string]*activeSession)
+		ln.sessions = make(map[uint64]*activeSession)
 	}
-	ln.sessions[ID] = s
+	ln.sessions[id] = s
 }
 
-func (ln *Listener) forgetSession(ID string, s *activeSession) {
+func (ln *Listener) forgetSession(id uint64, s *activeSession) {
 	ln.mu.Lock()
-	if cur, ok := ln.sessions[ID]; ok && cur == s {
-		delete(ln.sessions, ID)
+	if cur, ok := ln.sessions[id]; ok && cur == s {
+		delete(ln.sessions, id)
 	}
 	ln.mu.Unlock()
 }
 
-func (ln *Listener) deleteSession(ID string) {
+func (ln *Listener) deleteSession(id uint64) {
 	ln.mu.Lock()
 	defer ln.mu.Unlock()
 
-	s, exists := ln.sessions[ID]
+	s, exists := ln.sessions[id]
 	if !exists {
 		return
 	}
-	delete(ln.sessions, ID)
-	// Close without holding ln.mu (the close hook re-acquires it).
+	delete(ln.sessions, id)
 	go s.session.Close()
 }
 
@@ -479,15 +465,14 @@ func (ln *Listener) deleteSession(ID string) {
 // ============================================================================
 
 type initiatorHandshakeMessage struct {
-	length          uint16
-	ProtocolVersion uint8
-	SessionID       [32]byte
-	Nonce           uint16
+	SessionID       uint64
 	Random          [32]byte
-	publicKeyLen    uint8
 	PublicKey       []byte
-	signatureLen    uint8
 	Signature       []byte
+	Nonce           uint16
+	ProtocolVersion uint8
+	publicKeyLen    uint8
+	signatureLen    uint8
 }
 
 func parseInitiatorHandshakeMessage(data []byte) (*initiatorHandshakeMessage, error) {
@@ -495,18 +480,19 @@ func parseInitiatorHandshakeMessage(data []byte) (*initiatorHandshakeMessage, er
 		return nil, ErrMalformedHandshake
 	}
 
-	msg := &initiatorHandshakeMessage{}
-	msg.ProtocolVersion = data[0]
-	copy(msg.SessionID[:], data[1:33])
-	msg.Nonce = binary.BigEndian.Uint16(data[33:35])
-	copy(msg.Random[:], data[35:67])
-	msg.publicKeyLen = data[67]
+	msg := &initiatorHandshakeMessage{
+		ProtocolVersion: data[0],
+		SessionID:       binary.BigEndian.Uint64(data[1:9]),
+		Nonce:           binary.BigEndian.Uint16(data[9:11]),
+		publicKeyLen:    data[43],
+	}
+	copy(msg.Random[:], data[11:43])
 
-	pubKeyEnd := 68 + int(msg.publicKeyLen)
+	pubKeyEnd := 44 + int(msg.publicKeyLen)
 	if len(data) < pubKeyEnd+1 {
 		return nil, errors.New("malformed handshake: public key out of bounds")
 	}
-	msg.PublicKey = data[68:pubKeyEnd]
+	msg.PublicKey = data[44:pubKeyEnd]
 
 	msg.signatureLen = data[pubKeyEnd]
 	sigEnd := pubKeyEnd + 1 + int(msg.signatureLen)
@@ -519,20 +505,19 @@ func parseInitiatorHandshakeMessage(data []byte) (*initiatorHandshakeMessage, er
 }
 
 type responderHandshakeMessage struct {
-	length                    uint16
-	ProtocolVersion           uint8
-	SessionID                 [32]byte
-	Nonce                     uint16
+	SessionID                 uint64
+	PublicKey                 []byte
+	Signature                 []byte
 	InitialStreamWindow       uint32
 	InitialSessionWindow      uint32
 	WindowUpdateRatio         uint32
 	MaxFrameDataLen           uint32
+	Nonce                     uint16
+	ProtocolVersion           uint8
+	publicKeyLen              uint8
+	signatureLen              uint8
 	Reliability               bool
 	AllowConnectionResumption bool
-	publicKeyLen              uint8
-	PublicKey                 []byte
-	signatureLen              uint8
-	Signature                 []byte
 }
 
 func parseResponderHandshakeMessage(data []byte) (*responderHandshakeMessage, error) {
@@ -540,23 +525,24 @@ func parseResponderHandshakeMessage(data []byte) (*responderHandshakeMessage, er
 		return nil, errors.New("responder handshake message too short")
 	}
 
-	msg := &responderHandshakeMessage{}
-	msg.ProtocolVersion = data[0]
-	copy(msg.SessionID[:], data[1:33])
-	msg.Nonce = binary.BigEndian.Uint16(data[33:35])
-	msg.InitialStreamWindow = binary.BigEndian.Uint32(data[35:39])
-	msg.InitialSessionWindow = binary.BigEndian.Uint32(data[39:43])
-	msg.WindowUpdateRatio = binary.BigEndian.Uint32(data[43:47])
-	msg.MaxFrameDataLen = binary.BigEndian.Uint32(data[47:51])
-	msg.Reliability = data[51] == 1
-	msg.AllowConnectionResumption = data[52] == 1
+	msg := &responderHandshakeMessage{
+		ProtocolVersion:           data[0],
+		SessionID:                 binary.BigEndian.Uint64(data[1:9]),
+		Nonce:                     binary.BigEndian.Uint16(data[9:11]),
+		InitialStreamWindow:       binary.BigEndian.Uint32(data[11:15]),
+		InitialSessionWindow:      binary.BigEndian.Uint32(data[15:19]),
+		WindowUpdateRatio:         binary.BigEndian.Uint32(data[19:23]),
+		MaxFrameDataLen:           binary.BigEndian.Uint32(data[23:27]),
+		Reliability:               data[27] == 1,
+		AllowConnectionResumption: data[28] == 1,
+		publicKeyLen:              data[29],
+	}
 
-	msg.publicKeyLen = data[53]
-	pubEnd := 54 + int(msg.publicKeyLen)
+	pubEnd := 30 + int(msg.publicKeyLen)
 	if len(data) < pubEnd+1 {
 		return nil, errors.New("malformed responder handshake: public key out of bounds")
 	}
-	msg.PublicKey = data[54:pubEnd]
+	msg.PublicKey = data[30:pubEnd]
 
 	msg.signatureLen = data[pubEnd]
 	sigEnd := pubEnd + 1 + int(msg.signatureLen)
@@ -569,7 +555,7 @@ func parseResponderHandshakeMessage(data []byte) (*responderHandshakeMessage, er
 }
 
 func BuildInitiatorHandshake(
-	sessionID [32]byte,
+	sessionID uint64,
 	nonce uint16,
 	priv ed25519.PrivateKey,
 ) ([]byte, error) {
@@ -579,24 +565,23 @@ func BuildInitiatorHandshake(
 		return nil, err
 	}
 
-	signedLen := 1 + 32 + 2 + 32 + 1 + len(pub)
+	signedLen := 1 + 8 + 2 + 32 + 1 + len(pub) // 76 bytes
 	totalLen := signedLen + 1 + ed25519.SignatureSize
 
-	payload := make([]byte, totalLen)
+	packet := make([]byte, 2+totalLen)
+	binary.BigEndian.PutUint16(packet[0:2], uint16(totalLen))
+	payload := packet[2:]
+
 	payload[0] = PROTOCOL_VERSION
-	copy(payload[1:33], sessionID[:])
-	binary.BigEndian.PutUint16(payload[33:35], nonce)
-	copy(payload[35:67], randomBytes[:])
-	payload[67] = byte(len(pub))
-	copy(payload[68:68+len(pub)], pub)
+	binary.BigEndian.PutUint64(payload[1:9], sessionID)
+	binary.BigEndian.PutUint16(payload[9:11], nonce)
+	copy(payload[11:43], randomBytes[:])
+	payload[43] = byte(len(pub))
+	copy(payload[44:44+len(pub)], pub)
 
 	sig := ed25519.Sign(priv, payload[:signedLen])
 	payload[signedLen] = byte(len(sig))
 	copy(payload[signedLen+1:], sig)
-
-	packet := make([]byte, 2+totalLen)
-	binary.BigEndian.PutUint16(packet[0:2], uint16(totalLen))
-	copy(packet[2:], payload)
 
 	return packet, nil
 }

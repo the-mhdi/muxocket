@@ -11,15 +11,11 @@ import (
 
 type writeFrame struct {
 	pBuf   *[]byte
+	meta   any // *unackedFrame | *Channel | *StreamFlow | *SessionFlow
+	offset uint64
 	length uint32
 	chID   uint32
 	flag   uint8
-	offset uint64
-
-	ack         *unackedFrame
-	ackCh       *Channel
-	streamFlow  *StreamFlow
-	sessionFlow *SessionFlow
 }
 
 type unackedFrame struct {
@@ -84,20 +80,19 @@ type writeScheduler struct {
 	connReady chan struct{}
 	writes    chan writeFrame
 	ctrlQueue chan writeFrame
-	closed    atomic.Bool
 	die       chan struct{}
 	exited    chan struct{}
-
-	dgram []byte
+	dgramBuf  *[]byte
+	closed    atomic.Bool
 }
 
 func newWriteScheduler(s *Session, conn io.Writer, queueDepth int) *writeScheduler {
 	if queueDepth <= 0 {
-		queueDepth = 128
+		queueDepth = 32
 	}
 	ctrlDepth := queueDepth
-	if ctrlDepth < 128 {
-		ctrlDepth = 128
+	if ctrlDepth < 32 {
+		ctrlDepth = 32
 	}
 
 	ws := &writeScheduler{
@@ -131,16 +126,12 @@ func (ws *writeScheduler) currentConn() io.Writer {
 }
 
 func releaseFrame(f *writeFrame) {
-	if f.ack != nil {
-		f.ack.release()
+	if uf, ok := f.meta.(*unackedFrame); ok {
+		uf.release()
 	} else if f.pBuf != nil {
 		_ = defaultAllocator.Put(f.pBuf)
 	}
-	f.pBuf = nil
-	f.ack = nil
-	f.ackCh = nil
-	f.streamFlow = nil
-	f.sessionFlow = nil
+	*f = writeFrame{}
 }
 
 func (ws *writeScheduler) compactAndResolveControlFrames(b *batchState, n int) int {
@@ -149,28 +140,23 @@ func (ws *writeScheduler) compactAndResolveControlFrames(b *batchState, n int) i
 	for i := 0; i < n; i++ {
 		f := &b.frames[i]
 
-		if ch := f.ackCh; ch != nil {
-			ch.ackPending.Store(false)
-			f.offset = ch.ackOffset.Load()
-		}
-
-		if sf := f.streamFlow; sf != nil {
-			delta := sf.unflushed.Swap(0)
-			sf.updPending.Store(false)
+		switch m := f.meta.(type) {
+		case *Channel:
+			m.ackPending.Store(false)
+			f.offset = m.ackOffset.Load()
+		case *StreamFlow:
+			delta := m.unflushed.Swap(0)
+			m.updPending.Store(false)
 			if delta <= 0 {
 				releaseFrame(f)
-				*f = writeFrame{}
 				continue
 			}
 			f.length = uint32(delta)
-		}
-
-		if sf := f.sessionFlow; sf != nil {
-			delta := sf.unflushed.Swap(0)
-			sf.updPending.Store(false)
+		case *SessionFlow:
+			delta := m.unflushed.Swap(0)
+			m.updPending.Store(false)
 			if delta <= 0 {
 				releaseFrame(f)
-				*f = writeFrame{}
 				continue
 			}
 			f.length = uint32(delta)
@@ -199,7 +185,6 @@ func (ws *writeScheduler) compactAndResolveControlFrames(b *batchState, n int) i
 
 		if merged {
 			releaseFrame(f)
-			*f = writeFrame{}
 			continue
 		}
 
@@ -213,10 +198,14 @@ func (ws *writeScheduler) compactAndResolveControlFrames(b *batchState, n int) i
 }
 
 type batchState struct {
-	hdrs   [MaxBatchFramesInWriter + 1][17]byte
+	hdrs   [MaxBatchFramesInWriter + 1][FrameHeaderLen]byte
 	raw    [(MaxBatchFramesInWriter + 1) * 2][]byte
 	frames [MaxBatchFramesInWriter + 1]writeFrame
 	bufs   net.Buffers
+}
+
+var batchStatePool = sync.Pool{
+	New: func() any { return new(batchState) },
 }
 
 func (ws *writeScheduler) writeBatch(b *batchState, writer io.Writer, n int) error {
@@ -225,24 +214,24 @@ func (ws *writeScheduler) writeBatch(b *batchState, writer io.Writer, n int) err
 		return nil
 	}
 	frames := b.frames[:outCount]
+	sid := ws.session.id
 
 	defer func() {
 		for i := 0; i < outCount; i++ {
 			releaseFrame(&frames[i])
-			frames[i] = writeFrame{}
 		}
 	}()
 
 	var err error
 	if dw, ok := writer.(datagramWriter); ok {
-		err = ws.flushDatagrams(writer, frames, dw.maxDatagramSize())
+		err = ws.flushDatagrams(writer, sid, frames, dw.maxDatagramSize())
 	} else {
 		bufSlice := b.raw[:0]
 		for i := range frames {
 			f := &frames[i]
 			h := &b.hdrs[i]
-			putHeader(h, f)
-			bufSlice = append(bufSlice, h[:17])
+			putHeader(h, sid, f)
+			bufSlice = append(bufSlice, h[:FrameHeaderLen])
 			if f.length > 0 && f.pBuf != nil {
 				bufSlice = append(bufSlice, (*f.pBuf)[:f.length])
 			}
@@ -250,7 +239,7 @@ func (ws *writeScheduler) writeBatch(b *batchState, writer io.Writer, n int) err
 		b.bufs = bufSlice
 		_, err = b.bufs.WriteTo(writer)
 		b.bufs = nil
-		for i := range b.raw {
+		for i := range bufSlice {
 			b.raw[i] = nil
 		}
 	}
@@ -275,7 +264,8 @@ func (ws *writeScheduler) collect(b *batchState, start int) int {
 
 func (ws *writeScheduler) writeLoop() {
 	defer close(ws.exited)
-	b := new(batchState)
+	b := batchStatePool.Get().(*batchState)
+	defer batchStatePool.Put(b)
 
 	for {
 		var firstFrame writeFrame
@@ -311,7 +301,6 @@ func (ws *writeScheduler) writeLoop() {
 			case <-ws.die:
 				for i := 0; i < batchCount; i++ {
 					releaseFrame(&b.frames[i])
-					b.frames[i] = writeFrame{}
 				}
 				ws.drainAndCleanup()
 				return
@@ -368,31 +357,31 @@ func (ws *writeScheduler) alterConnIfSame(w io.Writer) {
 	ws.connMu.Unlock()
 }
 
-func putHeader(h *[17]byte, f *writeFrame) {
+func putHeader(h *[FrameHeaderLen]byte, sessionID uint64, f *writeFrame) {
 	binary.BigEndian.PutUint32(h[0:4], f.length)
-	h[4] = f.flag
-	binary.BigEndian.PutUint32(h[5:9], f.chID)
-	binary.BigEndian.PutUint64(h[9:17], f.offset)
+	binary.BigEndian.PutUint64(h[4:12], sessionID)
+	h[12] = f.flag
+	binary.BigEndian.PutUint32(h[13:17], f.chID)
+	binary.BigEndian.PutUint64(h[17:25], f.offset)
 }
 
-func (ws *writeScheduler) flushDatagrams(w io.Writer, frames []writeFrame, max int) error {
-	if max < 17 {
-		max = 17
+func (ws *writeScheduler) flushDatagrams(w io.Writer, sid uint64, frames []writeFrame, max int) error {
+	if max < FrameHeaderLen {
+		max = FrameHeaderLen
 	}
-	if cap(ws.dgram) < max {
-		ws.dgram = make([]byte, 0, max)
-	}
-	buf := ws.dgram[:0]
-	var h [17]byte
-
-	flush := func() error {
-		if len(buf) == 0 {
-			return nil
+	if ws.dgramBuf == nil || cap(*ws.dgramBuf) < max {
+		if ws.dgramBuf != nil {
+			_ = defaultAllocator.Put(ws.dgramBuf)
 		}
-		_, err := w.Write(buf)
-		buf = buf[:0]
-		return err
+		if max <= MaxAllocSize {
+			ws.dgramBuf = defaultAllocator.Get(max)
+		} else {
+			b := make([]byte, max)
+			ws.dgramBuf = &b
+		}
 	}
+	buf := (*ws.dgramBuf)[:0]
+	var h [FrameHeaderLen]byte
 
 	for i := range frames {
 		f := &frames[i]
@@ -400,17 +389,29 @@ func (ws *writeScheduler) flushDatagrams(w io.Writer, frames []writeFrame, max i
 		if f.length > 0 && f.pBuf != nil {
 			payload = (*f.pBuf)[:f.length]
 		}
-		need := 17 + len(payload)
-		if len(buf)+need > max {
-			if err := flush(); err != nil {
+		need := FrameHeaderLen + len(payload)
+		if len(buf)+need > max && len(buf) > 0 {
+			if _, err := w.Write(buf); err != nil {
 				return err
 			}
+			buf = buf[:0]
 		}
-		putHeader(&h, f)
+		putHeader(&h, sid, f)
 		if need > max {
-			tmp := make([]byte, 0, need)
+			var pTmp *[]byte
+			var tmp []byte
+			if need <= MaxAllocSize {
+				pTmp = defaultAllocator.Get(need)
+				tmp = (*pTmp)[:0]
+			} else {
+				tmp = make([]byte, 0, need)
+			}
 			tmp = append(append(tmp, h[:]...), payload...)
-			if _, err := w.Write(tmp); err != nil {
+			_, err := w.Write(tmp)
+			if pTmp != nil {
+				_ = defaultAllocator.Put(pTmp)
+			}
+			if err != nil {
 				return err
 			}
 			continue
@@ -418,10 +419,18 @@ func (ws *writeScheduler) flushDatagrams(w io.Writer, frames []writeFrame, max i
 		buf = append(buf, h[:]...)
 		buf = append(buf, payload...)
 	}
-	return flush()
+	if len(buf) > 0 {
+		_, err := w.Write(buf)
+		return err
+	}
+	return nil
 }
 
 func (ws *writeScheduler) drainAndCleanup() {
+	if ws.dgramBuf != nil {
+		_ = defaultAllocator.Put(ws.dgramBuf)
+		ws.dgramBuf = nil
+	}
 	for {
 		select {
 		case f := <-ws.writes:

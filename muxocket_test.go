@@ -919,8 +919,8 @@ func (l *lossyFrameConn) Write(b []byte) (int, error) {
 		b = b[toDrop:]
 	}
 
-	// Intercept the first 17-byte ARQ FLG_DATA frame header
-	if !l.dropped.Load() && len(b) == 17 && b[4] == FLG_DATA {
+	// Intercept the first ARQ FLG_DATA frame header
+	if !l.dropped.Load() && len(b) == FrameHeaderLen && b[12] == FLG_DATA {
 		dataLen := int(binary.BigEndian.Uint32(b[0:4]))
 		l.dropped.Store(true)
 		l.droppingLen = dataLen
@@ -1881,20 +1881,18 @@ func TestNoLeaks_AllTransportsAndPayloads(t *testing.T) {
 func assertNoInternalSessionLeaks(t *testing.T, s *Session) {
 	t.Helper()
 
+	time.Sleep(100 * time.Millisecond) // Allow any channel finalizers to run
 	s.channelsMu.RLock()
-	time.Sleep(100 * time.Millisecond) // Allow any pending channel finalizers to run
 	activeCh := len(s.channels)
-	pendingCh := len(s.pending)
-	pendingB := s.pendingBytes
 	s.channelsMu.RUnlock()
 
 	s.arqMu.Lock()
 	activeARQ := len(s.arqSet)
 	s.arqMu.Unlock()
 
-	if activeCh != 0 || pendingCh != 0 || pendingB != 0 || activeARQ != 0 {
-		t.Fatalf("Session internal leak: activeChannels=%d pendingChannels=%d pendingBytes=%d arqSet=%d",
-			activeCh, pendingCh, pendingB, activeARQ)
+	if activeCh != 0 || activeARQ != 0 {
+		t.Fatalf("Session internal leak: activeChannels=%d arqSet=%d",
+			activeCh, activeARQ)
 	}
 }
 

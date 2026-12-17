@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	MinChunkCap     = 16       // minimum slots per chunk
+	MinChunkCap     = 8        // minimum slots per chunk
 	MaxChunkCap     = 64 << 10 // max slots in a chunk
 	MaxRecycleSlots = 1 << 10  // max slots allowed in free-list
 )

@@ -30,6 +30,7 @@ func TestDialer_Listener_TCP_EndToEnd(t *testing.T) {
 	}
 	defer ln.Close()
 
+	srvChReady := make(chan struct{})
 	serverDone := make(chan struct{})
 	go func() {
 		defer close(serverDone)
@@ -38,17 +39,17 @@ func TestDialer_Listener_TCP_EndToEnd(t *testing.T) {
 			t.Errorf("Server Accept failed: %v", err)
 			return
 		}
-		//defer sessServer.Close()
+		defer sessServer.Close()
 
 		chServer, err := sessServer.OpenChannel("e2e01")
 		if err != nil {
 			t.Errorf("Server OpenChannel failed: %v", err)
 			return
 		}
+		close(srvChReady)
 
 		buf := make([]byte, 12)
 		if _, err := io.ReadFull(chServer, buf); err != nil {
-
 			t.Errorf("Server Read error: %v", err)
 			return
 		}
@@ -79,14 +80,12 @@ func TestDialer_Listener_TCP_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Client OpenChannel failed: %v", err)
 	}
-	print(chClient.closed.Load())
+	<-srvChReady
 	if _, err := chClient.Write([]byte("hello server")); err != nil {
 		t.Fatalf("Client Write failed: %v", err)
 	}
-	print(chClient.closed.Load())
 	reply := make([]byte, 12)
 	if _, err := io.ReadFull(chClient, reply); err != nil {
-		print(chClient.closed.Load())
 		t.Fatalf("Client Read failed: %v", err)
 	}
 	if string(reply) != "hello client" {
@@ -151,6 +150,9 @@ func TestDialer_CapabilitiesNegotiation(t *testing.T) {
 	if sess.config.InitialStreamWindow != cfg.InitialStreamWindow {
 		t.Errorf("Client session config not updated: got %d", sess.config.InitialStreamWindow)
 	}
+	if sess.ID() == 0 || sess.ID() != resp.SessionID {
+		t.Errorf("Expected non-zero matching uint64 SessionID, got %d vs %d", sess.ID(), resp.SessionID)
+	}
 }
 
 // ============================================================================
@@ -165,7 +167,7 @@ func TestListener_Handshake_InvalidProtocolVersion(t *testing.T) {
 	ln := &Listener{
 		sessionConfig:    DefaultConfig(),
 		handshakeTimeout: 1 * time.Second,
-		sessions:         make(map[string]*activeSession),
+		sessions:         make(map[uint64]*activeSession),
 	}
 
 	errChan := make(chan error, 1)
@@ -175,7 +177,7 @@ func TestListener_Handshake_InvalidProtocolVersion(t *testing.T) {
 	}()
 
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	packet, err := BuildInitiatorHandshake([32]byte{}, 0, priv)
+	packet, err := BuildInitiatorHandshake(0, 0, priv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +199,7 @@ func TestListener_Handshake_MalformedLengths(t *testing.T) {
 	ln := &Listener{
 		sessionConfig:    DefaultConfig(),
 		handshakeTimeout: 1 * time.Second,
-		sessions:         make(map[string]*activeSession),
+		sessions:         make(map[uint64]*activeSession),
 	}
 
 	t.Run("TooShort", func(t *testing.T) {
@@ -207,7 +209,7 @@ func TestListener_Handshake_MalformedLengths(t *testing.T) {
 
 		go func() {
 			var lenBuf [2]byte
-			binary.BigEndian.PutUint16(lenBuf[:], 100) // Less than MinInitiatorHandshakeLen (165)
+			binary.BigEndian.PutUint16(lenBuf[:], 100) // Less than MinInitiatorHandshakeLen (141)
 			_, _ = cClient.Write(lenBuf[:])
 		}()
 
@@ -240,10 +242,10 @@ func TestListener_Handshake_MalformedLengths(t *testing.T) {
 		defer cServer.Close()
 
 		_, priv, _ := ed25519.GenerateKey(rand.Reader)
-		packet, _ := BuildInitiatorHandshake([32]byte{}, 0, priv)
+		packet, _ := BuildInitiatorHandshake(0, 0, priv)
 
-		// Byte index 69 is publicKeyLen (2-byte prefix + 67)
-		packet[69] = 200 // Overflows the buffer
+		// Byte index 45 is publicKeyLen (2-byte prefix + 43)
+		packet[45] = 200 // Overflows the buffer
 
 		go func() {
 			_, _ = cClient.Write(packet)
@@ -264,7 +266,7 @@ func TestListener_Handshake_TamperedSignature(t *testing.T) {
 	ln := &Listener{
 		sessionConfig:    DefaultConfig(),
 		handshakeTimeout: 1 * time.Second,
-		sessions:         make(map[string]*activeSession),
+		sessions:         make(map[uint64]*activeSession),
 	}
 
 	errChan := make(chan error, 1)
@@ -274,7 +276,7 @@ func TestListener_Handshake_TamperedSignature(t *testing.T) {
 	}()
 
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	packet, _ := BuildInitiatorHandshake([32]byte{}, 0, priv)
+	packet, _ := BuildInitiatorHandshake(0, 0, priv)
 
 	// Tamper with the last byte of the signature
 	packet[len(packet)-1] ^= 0xFF
@@ -297,7 +299,7 @@ func TestListener_Handshake_NewSession_NonZeroNonceRejected(t *testing.T) {
 	ln := &Listener{
 		sessionConfig:    DefaultConfig(),
 		handshakeTimeout: 1 * time.Second,
-		sessions:         make(map[string]*activeSession),
+		sessions:         make(map[uint64]*activeSession),
 	}
 
 	errChan := make(chan error, 1)
@@ -308,7 +310,7 @@ func TestListener_Handshake_NewSession_NonZeroNonceRejected(t *testing.T) {
 
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	// Nonce is 1 instead of 0 on a zero session ID
-	packet, _ := BuildInitiatorHandshake([32]byte{}, 1, priv)
+	packet, _ := BuildInitiatorHandshake(0, 1, priv)
 
 	if _, err := cClient.Write(packet); err != nil {
 		t.Fatal(err)
@@ -335,7 +337,7 @@ func TestDialer_ServerTamperedSignature(t *testing.T) {
 		// Forge server responder handshake
 		ln := &Listener{sessionConfig: DefaultConfig()}
 		_, serverPriv, _ := ed25519.GenerateKey(rand.Reader)
-		res, _ := ln.buildResponderHandshake("12345678901234567890123456789012", 0, serverPriv, buf)
+		res, _ := ln.buildResponderHandshake(0x123456789ABCDEF0, 0, serverPriv, buf)
 
 		// Corrupt signature byte
 		res[len(res)-1] ^= 0xEE
@@ -401,14 +403,10 @@ func TestListener_SessionResumption_Success(t *testing.T) {
 	}
 	defer conn2.Close()
 
-	var sid [32]byte
-	copy(sid[:], resp.SessionID[:])
-	resumePacket, err := BuildInitiatorHandshake(sid, 1, clientPriv)
+	resumePacket, err := BuildInitiatorHandshake(resp.SessionID, 1, clientPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Read server confirmation
 
 	done := make(chan error, 1)
 	go func() {
@@ -432,10 +430,8 @@ func TestListener_SessionResumption_Success(t *testing.T) {
 				return fmt.Errorf("expected responder nonce 1, got %d", resumeResp.Nonce)
 			}
 
-			// Apply new connection to the existing client session
 			sessClient.alterConnection(conn2)
 
-			// Verify channel can still write post-resumption
 			if _, err := chClient.Write([]byte("data after resumption")); err != nil {
 				return fmt.Errorf("write post-resumption: %w", err)
 			}
@@ -455,7 +451,6 @@ func TestListener_SessionResumption_Success(t *testing.T) {
 		t.Fatal("timeout waiting for resumption")
 	}
 	sessClient.Close()
-
 }
 
 func TestListener_SessionResumption_ReplayAttackRejected(t *testing.T) {
@@ -467,24 +462,21 @@ func TestListener_SessionResumption_ReplayAttackRejected(t *testing.T) {
 		sessionConfig:             DefaultConfig(),
 		handshakeTimeout:          1 * time.Second,
 		AllowConnectionResumption: true,
-		sessions:                  make(map[string]*activeSession),
+		sessions:                  make(map[uint64]*activeSession),
 	}
 
 	_, clientPriv, _ := ed25519.GenerateKey(rand.Reader)
 	clientPub := clientPriv.Public().(ed25519.PublicKey)
 	_, serverPriv, _ := ed25519.GenerateKey(rand.Reader)
 
-	sid := "12345678901234567890123456789012"
-	var sidBytes [32]byte
-	copy(sidBytes[:], sid)
+	const sid uint64 = 0x1122334455667788
 
-	// Pre-register active session with Nonce = 1
 	active := &activeSession{
-		id:                  sid,
-		session:             NewSessionWithID(newIdleConn(t), DefaultConfig(), sid),
-		initiatorPublicKey:  clientPub,
-		responderPrivateKey: serverPriv,
+		id:      sid,
+		session: NewSessionWithID(newIdleConn(t), DefaultConfig(), sid),
 	}
+	copy(active.initiatorPublicKey[:], clientPub)
+	copy(active.responderPrivateKey[:], serverPriv)
 	active.nonce.Store(1)
 	ln.saveSession(sid, active)
 
@@ -495,7 +487,7 @@ func TestListener_SessionResumption_ReplayAttackRejected(t *testing.T) {
 	}()
 
 	// Attacker replays old Nonce = 1
-	replayedPacket, _ := BuildInitiatorHandshake(sidBytes, 1, clientPriv)
+	replayedPacket, _ := BuildInitiatorHandshake(sid, 1, clientPriv)
 	_, _ = cClient.Write(replayedPacket)
 
 	err := <-errChan
@@ -513,23 +505,21 @@ func TestListener_SessionResumption_WrongKey_HijackingAttempt(t *testing.T) {
 		sessionConfig:             DefaultConfig(),
 		handshakeTimeout:          1 * time.Second,
 		AllowConnectionResumption: true,
-		sessions:                  make(map[string]*activeSession),
+		sessions:                  make(map[uint64]*activeSession),
 	}
 
 	_, legitPriv, _ := ed25519.GenerateKey(rand.Reader)
 	legitPub := legitPriv.Public().(ed25519.PublicKey)
 	_, serverPriv, _ := ed25519.GenerateKey(rand.Reader)
 
-	sid := "legitimate_session_id_32_bytes!!" // must be exactly 32 bytes
-	var sidBytes [32]byte
-	copy(sidBytes[:], sid)
+	const sid uint64 = 0xAABBCCDDEEFF0011
 
 	active := &activeSession{
-		id:                  sid,
-		session:             NewSessionWithID(newIdleConn(t), DefaultConfig(), sid),
-		initiatorPublicKey:  legitPub,
-		responderPrivateKey: serverPriv,
+		id:      sid,
+		session: NewSessionWithID(newIdleConn(t), DefaultConfig(), sid),
 	}
+	copy(active.initiatorPublicKey[:], legitPub)
+	copy(active.responderPrivateKey[:], serverPriv)
 	active.nonce.Store(0)
 	ln.saveSession(sid, active)
 
@@ -541,7 +531,7 @@ func TestListener_SessionResumption_WrongKey_HijackingAttempt(t *testing.T) {
 
 	// Attacker tries to resume legit session using their OWN keypair
 	_, attackerPriv, _ := ed25519.GenerateKey(rand.Reader)
-	hijackPacket, _ := BuildInitiatorHandshake(sidBytes, 1, attackerPriv)
+	hijackPacket, _ := BuildInitiatorHandshake(sid, 1, attackerPriv)
 	_, _ = cClient.Write(hijackPacket)
 
 	err := <-errChan
@@ -559,7 +549,7 @@ func TestListener_SessionResumption_Disabled(t *testing.T) {
 		sessionConfig:             DefaultConfig(),
 		handshakeTimeout:          1 * time.Second,
 		AllowConnectionResumption: false, // Disabled
-		sessions:                  make(map[string]*activeSession),
+		sessions:                  make(map[uint64]*activeSession),
 	}
 
 	errChan := make(chan error, 1)
@@ -569,9 +559,7 @@ func TestListener_SessionResumption_Disabled(t *testing.T) {
 	}()
 
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	var sid [32]byte
-	copy(sid[:], "existing_session_id_32_bytes___")
-	packet, _ := BuildInitiatorHandshake(sid, 1, priv)
+	packet, _ := BuildInitiatorHandshake(0xCAFEBABE12345678, 1, priv)
 
 	_, _ = cClient.Write(packet)
 
@@ -630,6 +618,7 @@ func TestListenPacket_UDP_HandshakeAndData(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.Reliability = true
+	cfg.RetransmitTimeout = 30 * time.Millisecond
 
 	ln, err := ListenPacket(pconn, 1500, cfg)
 	if err != nil {
@@ -693,9 +682,6 @@ func TestListenPacket_UDP_HandshakeAndData(t *testing.T) {
 	}
 }
 
-// newIdleConn returns one end of a pipe whose peer is never written to, so a
-// session built on it just sits in readLoop without touching the handshake
-// transport under test.
 func newIdleConn(t *testing.T) net.Conn {
 	a, b := net.Pipe()
 	t.Cleanup(func() { a.Close(); b.Close() })

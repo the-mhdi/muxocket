@@ -1,6 +1,9 @@
 package muxocket
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -13,46 +16,44 @@ import (
 
 // ============================================================================
 // VIRTUAL DATAGRAM CONNECTION ADAPTER (packetSubConn)
-// Bridges UDP/IP datagrams into an io.ReadWriteCloser stream for Session
+// Bridges UDP/IP datagrams into an io.ReadWriteCloser stream for Session using SessionID
 // ============================================================================
 
 type packetSubConn struct {
-	ln         *Listener
-	remoteAddr net.Addr
-
-	// Fast 0-alloc identifiers
+	ln          *Listener
+	remoteAddr  net.Addr
 	udpAddrPort netip.AddrPort
-	ipAddr      netip.Addr
+	sessionID   uint64
 
 	queue     RingBuffer
-	waitState atomic.Uint32 // stateIdle or stateWaiting (for Read)
 	readMu    sync.Mutex
 	notify    chan struct{}
-	closed    atomic.Bool
 	die       chan struct{}
-
 	closeOnce sync.Once
 
-	readDeadline  atomic.Pointer[time.Time]
-	writeDeadline atomic.Pointer[time.Time]
+	readDeadlineNs atomic.Int64
+	waitState      atomic.Uint32 // stateIdle or stateWaiting
+	closed         atomic.Bool
 }
 
 func newPacketSubConn(ln *Listener, raddr net.Addr) *packetSubConn {
-	sub := &packetSubConn{
-		ln:         ln,
-		remoteAddr: raddr,
-		queue:      NewBufferRing(16),
-		notify:     make(chan struct{}, 1),
-		die:        make(chan struct{}),
-	}
+	var uap netip.AddrPort
 	if u, ok := raddr.(*net.UDPAddr); ok {
-		sub.udpAddrPort = u.AddrPort()
-	} else if ip, ok := raddr.(*net.IPAddr); ok {
-		if a, ok := netip.AddrFromSlice(ip.IP); ok {
-			sub.ipAddr = a.Unmap()
-		}
+		uap = u.AddrPort()
 	}
-	return sub
+	return newSessionPacketSubConn(ln, 0, raddr, uap)
+}
+
+func newSessionPacketSubConn(ln *Listener, sid uint64, raddr net.Addr, uap netip.AddrPort) *packetSubConn {
+	return &packetSubConn{
+		ln:          ln,
+		remoteAddr:  raddr,
+		udpAddrPort: uap,
+		sessionID:   sid,
+		queue:       NewBufferRing(MinChunkCap),
+		notify:      make(chan struct{}, 1),
+		die:         make(chan struct{}),
+	}
 }
 
 // ListenPacket creates a datagram-oriented listener (UDP, Raw IP).
@@ -71,7 +72,7 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 	} else {
 		cfg = DefaultConfig()
 	}
-	if maxData := uint32(MTU - 17); cfg.MaxFrameDataSize == 0 || cfg.MaxFrameDataSize > maxData {
+	if maxData := uint32(MTU - FrameHeaderLen); cfg.MaxFrameDataSize == 0 || cfg.MaxFrameDataSize > maxData {
 		cfg.MaxFrameDataSize = maxData
 	}
 
@@ -100,10 +101,8 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 		AllowConnectionResumption: true,
 		TransparentResumption:     true,
 		ConnectionResumeTimeout:   cfg.ConnectionResumeTimeout,
-		sessions:                  make(map[string]*activeSession),
-		peerConns:                 make(map[string]*packetSubConn),
-		peerUDPConns:              make(map[netip.AddrPort]*packetSubConn),
-		peerIPConns:               make(map[netip.Addr]*packetSubConn),
+		sessions:                  make(map[uint64]*activeSession),
+		peerConns:                 make(map[uint64]*packetSubConn),
 		acceptChan:                make(chan *Session, 64),
 		acceptDone:                make(chan struct{}),
 		mtu:                       MTU,
@@ -115,25 +114,106 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 	return ln, nil
 }
 
-func (ln *Listener) handleIncomingPacketConn(subConn *packetSubConn) {
-	activeSess, isResumed, err := ln.handshake(subConn)
+func isPacketHandshake(data []byte) bool {
+	if len(data) < 2+MinInitiatorHandshakeLen || len(data) > 2+MaxHandshakeLen {
+		return false
+	}
+	if int(binary.BigEndian.Uint16(data[0:2])) != len(data)-2 {
+		return false
+	}
+	payload := data[2:]
+	if payload[0] != PROTOCOL_VERSION {
+		return false
+	}
+	pubLen := int(payload[43])
+	if pubLen != ed25519.PublicKeySize || 44+pubLen+1 > len(payload) {
+		return false
+	}
+	sigLen := int(payload[44+pubLen])
+	return sigLen == ed25519.SignatureSize && 44+pubLen+1+sigLen == len(payload)
+}
+
+func (ln *Listener) registerPacketSubConn(sid uint64, sub *packetSubConn) bool {
+	ln.peerMu.Lock()
+	if ln.closed.Load() {
+		ln.peerMu.Unlock()
+		return false
+	}
+	ln.peerConns[sid] = sub
+	ln.peerMu.Unlock()
+	return true
+}
+
+func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAddrPort netip.AddrPort) {
+	if ln.closed.Load() {
+		return
+	}
+	parsedMsg, activeSess, isResumption, err := ln.verifyHandshakePayload(payload)
 	if err != nil {
-		_ = subConn.Close()
 		return
 	}
 
-	if isResumed && ln.TransparentResumption {
+	if isResumption {
+		res, err := ln.buildResponderHandshake(activeSess.id, parsedMsg.Nonce, activeSess.responderPrivateKey[:], payload)
+		if err != nil {
+			return
+		}
+		newSub := newSessionPacketSubConn(ln, activeSess.id, raddr, udpAddrPort)
+		if !ln.registerPacketSubConn(activeSess.id, newSub) {
+			_ = newSub.Close()
+			return
+		}
+		if _, err := newSub.Write(res); err != nil {
+			_ = newSub.Close()
+			return
+		}
+		ln.resumeSession(activeSess, newSub)
+		if ln.TransparentResumption {
+			return
+		}
+		select {
+		case <-ln.die:
+		case ln.acceptChan <- activeSess.session:
+		}
+		return
+	}
+
+	sid := ln.nextSessionID()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return
+	}
+	res, err := ln.buildResponderHandshake(sid, 0, priv, payload)
+	if err != nil {
+		return
+	}
+
+	sub := newSessionPacketSubConn(ln, sid, raddr, udpAddrPort)
+	if !ln.registerPacketSubConn(sid, sub) {
+		_ = sub.Close()
+		return
+	}
+
+	s := NewSessionWithID(sub, ln.sessionConfig, sid)
+	activeSess = ln.newActiveSession(sid, s, parsedMsg.PublicKey, priv)
+
+	if _, err := sub.Write(res); err != nil {
+		_ = s.Close()
+		return
+	}
+	if ln.closed.Load() {
+		_ = s.Close()
 		return
 	}
 
 	select {
 	case <-ln.die:
-		_ = subConn.Close()
-	case ln.acceptChan <- activeSess.session:
+		_ = s.Close()
+	case ln.acceptChan <- s:
 	}
 }
 
-// packetReadLoop reads incoming datagrams and routes them with zero allocation on the fast paths.
+// packetReadLoop reads incoming datagrams and routes frames directly by SessionID (0-alloc fast path).
 func (ln *Listener) packetReadLoop(MTU int) {
 	bufSize := MTU + 64
 	if bufSize > MaxAllocSize {
@@ -150,88 +230,51 @@ func (ln *Listener) packetReadLoop(MTU int) {
 		var n int
 		var raddr net.Addr
 		var udpAddrPort netip.AddrPort
-		var ipAddr netip.Addr
-		var isUDP, isIP bool
 		var err error
 
 		if ln.udpConn != nil {
-			// Fast path 1: 0-alloc UDP ingress via ReadFromUDPAddrPort
 			n, udpAddrPort, err = ln.udpConn.ReadFromUDPAddrPort(*pBuf)
-			isUDP = true
 		} else {
-			// Fast path 2: Raw IP / PacketConn
 			n, raddr, err = ln.pconn.ReadFrom(*pBuf)
-			if err == nil {
-				if ip, ok := raddr.(*net.IPAddr); ok {
-					if a, ok := netip.AddrFromSlice(ip.IP); ok {
-						ipAddr = a.Unmap()
-						isIP = true
-					}
-				}
-			}
 		}
 
-		if err == nil && n > MTU {
-			defaultAllocator.Put(pBuf)
-			continue
-		}
-		if err != nil {
-			defaultAllocator.Put(pBuf)
-			if ln.closed.Load() {
+		if err != nil || n == 0 || n > MTU {
+			_ = defaultAllocator.Put(pBuf)
+			if err != nil && ln.closed.Load() {
 				return
 			}
 			continue
 		}
-		if n == 0 {
-			defaultAllocator.Put(pBuf)
-			continue
-		}
 
 		*pBuf = (*pBuf)[:n]
+		data := *pBuf
 
-		// 0-alloc Map Lookup
-		var subConn *packetSubConn
-		var exists bool
-
-		ln.peerMu.RLock()
-		if isUDP {
-			subConn, exists = ln.peerUDPConns[udpAddrPort]
-		} else if isIP {
-			subConn, exists = ln.peerIPConns[ipAddr]
-		} else {
-			subConn, exists = ln.peerConns[raddr.String()]
-		}
-		ln.peerMu.RUnlock()
-
-		if exists && !subConn.closed.Load() {
-			if subConn.feed(pBuf) != nil {
-				_ = defaultAllocator.Put(pBuf)
-			}
+		if isPacketHandshake(data) {
+			go func(p *[]byte, ra net.Addr, uap netip.AddrPort) {
+				defer defaultAllocator.Put(p)
+				ln.handlePacketHandshake((*p)[2:], ra, uap)
+			}(pBuf, raddr, udpAddrPort)
 			continue
 		}
 
-		// New client registration
-		var remoteAddr net.Addr
-		if isUDP {
-			remoteAddr = net.UDPAddrFromAddrPort(udpAddrPort)
-		} else {
-			remoteAddr = raddr
+		if n < FrameHeaderLen {
+			_ = defaultAllocator.Put(pBuf)
+			continue
 		}
 
-		newSubConn := newPacketSubConn(ln, remoteAddr)
-		ln.peerMu.Lock()
-		if isUDP {
-			ln.peerUDPConns[udpAddrPort] = newSubConn
-		} else if isIP {
-			ln.peerIPConns[ipAddr] = newSubConn
+		sid := binary.BigEndian.Uint64(data[4:12])
+		if sid == 0 {
+			_ = defaultAllocator.Put(pBuf)
+			continue
 		}
-		ln.peerConns[remoteAddr.String()] = newSubConn
-		ln.peerMu.Unlock()
 
-		if newSubConn.feed(pBuf) != nil {
+		ln.peerMu.RLock()
+		subConn := ln.peerConns[sid]
+		ln.peerMu.RUnlock()
+
+		if subConn == nil || subConn.closed.Load() || subConn.feed(pBuf) != nil {
 			_ = defaultAllocator.Put(pBuf)
 		}
-		go ln.handleIncomingPacketConn(newSubConn)
 	}
 }
 
@@ -259,13 +302,13 @@ func (s *packetSubConn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	if s.closed.Load() || s.ln.closed.Load() {
+	if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
 		return 0, io.ErrClosedPipe
 	}
 
 	s.readMu.Lock()
 	defer func() {
-		if s.closed.Load() || s.ln.closed.Load() {
+		if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
 			for {
 				_, head, ok := s.queue.Pop()
 				if !ok {
@@ -282,8 +325,8 @@ func (s *packetSubConn) Read(b []byte) (int, error) {
 	totalRead := 0
 
 	var timerCh <-chan time.Time
-	if dl := s.readDeadline.Load(); dl != nil && !dl.IsZero() {
-		d := time.Until(*dl)
+	if dlNs := s.readDeadlineNs.Load(); dlNs != 0 {
+		d := time.Until(time.Unix(0, dlNs))
 		if d <= 0 {
 			return 0, os.ErrDeadlineExceeded
 		}
@@ -311,7 +354,7 @@ func (s *packetSubConn) Read(b []byte) (int, error) {
 			return totalRead, nil
 		}
 
-		if s.closed.Load() || s.ln.closed.Load() {
+		if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
 			return 0, io.ErrClosedPipe
 		}
 
@@ -346,7 +389,7 @@ func (s *packetSubConn) Read(b []byte) (int, error) {
 			return totalRead, nil
 		}
 
-		if s.closed.Load() || s.ln.closed.Load() {
+		if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
 			s.waitState.Store(stateIdle)
 			return 0, io.ErrClosedPipe
 		}
@@ -365,7 +408,7 @@ func (s *packetSubConn) Read(b []byte) (int, error) {
 }
 
 func (s *packetSubConn) ReadPacket() (*[]byte, error) {
-	if s.closed.Load() || s.ln.closed.Load() {
+	if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
 		return nil, io.ErrClosedPipe
 	}
 
@@ -378,17 +421,32 @@ func (s *packetSubConn) ReadPacket() (*[]byte, error) {
 			return head, nil
 		}
 
-		if s.closed.Load() || s.ln.closed.Load() {
+		if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
 			return nil, io.ErrClosedPipe
 		}
 
 		s.waitState.Store(stateWaiting)
+		_, head, ok = s.queue.Pop()
+		if ok && head != nil {
+			s.waitState.Store(stateIdle)
+			select {
+			case <-s.notify:
+			default:
+			}
+			return head, nil
+		}
+		if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
+			s.waitState.Store(stateIdle)
+			return nil, io.ErrClosedPipe
+		}
+
 		select {
 		case <-s.die:
+			s.waitState.Store(stateIdle)
 			return nil, io.ErrClosedPipe
 		case <-s.notify:
+			s.waitState.Store(stateIdle)
 		}
-		s.waitState.Store(stateIdle)
 	}
 }
 
@@ -403,7 +461,6 @@ func (s *packetSubConn) Write(b []byte) (int, error) {
 	var n int
 	var err error
 	if s.ln.udpConn != nil && s.udpAddrPort.IsValid() {
-		// Fast 0-alloc write for UDP
 		n, err = s.ln.udpConn.WriteToUDPAddrPort(b, s.udpAddrPort)
 	} else {
 		n, err = s.ln.pconn.WriteTo(b, s.remoteAddr)
@@ -419,7 +476,13 @@ func (s *packetSubConn) maxDatagramSize() int {
 	if s.ln == nil || s.ln.mtu <= 0 {
 		return 1400
 	}
-	return s.ln.mtu
+	max := s.ln.mtu
+	if s.ln.sessionConfig != nil && max > 1500 {
+		if lim := int(s.ln.sessionConfig.MaxFrameDataSize) + FrameHeaderLen; lim >= 1500 && lim < max {
+			max = lim
+		}
+	}
+	return max
 }
 
 func (s *packetSubConn) LocalAddr() net.Addr {
@@ -429,21 +492,30 @@ func (s *packetSubConn) LocalAddr() net.Addr {
 	return nil
 }
 
-func (s *packetSubConn) RemoteAddr() net.Addr { return s.remoteAddr }
-
-func (s *packetSubConn) SetDeadline(t time.Time) error {
-	s.readDeadline.Store(&t)
-	s.writeDeadline.Store(&t)
+func (s *packetSubConn) RemoteAddr() net.Addr {
+	if s.remoteAddr != nil {
+		return s.remoteAddr
+	}
+	if s.udpAddrPort.IsValid() {
+		return net.UDPAddrFromAddrPort(s.udpAddrPort)
+	}
 	return nil
 }
 
+func (s *packetSubConn) SetDeadline(t time.Time) error {
+	return s.SetReadDeadline(t)
+}
+
 func (s *packetSubConn) SetReadDeadline(t time.Time) error {
-	s.readDeadline.Store(&t)
+	if t.IsZero() {
+		s.readDeadlineNs.Store(0)
+	} else {
+		s.readDeadlineNs.Store(t.UnixNano())
+	}
 	return nil
 }
 
 func (s *packetSubConn) SetWriteDeadline(t time.Time) error {
-	s.writeDeadline.Store(&t)
 	return nil
 }
 
@@ -452,16 +524,10 @@ func (s *packetSubConn) Close() error {
 		s.closed.Store(true)
 		close(s.die)
 
-		if s.ln != nil {
+		if s.ln != nil && s.sessionID != 0 {
 			s.ln.peerMu.Lock()
-			if s.udpAddrPort.IsValid() {
-				delete(s.ln.peerUDPConns, s.udpAddrPort)
-			}
-			if s.ipAddr.IsValid() {
-				delete(s.ln.peerIPConns, s.ipAddr)
-			}
-			if s.remoteAddr != nil {
-				delete(s.ln.peerConns, s.remoteAddr.String())
+			if s.ln.peerConns[s.sessionID] == s {
+				delete(s.ln.peerConns, s.sessionID)
 			}
 			s.ln.peerMu.Unlock()
 		}

@@ -2,7 +2,6 @@ package muxocket
 
 import (
 	"io"
-	"net"
 	"testing"
 	"time"
 )
@@ -23,38 +22,35 @@ func readN(t *testing.T, ch *Channel, n int) string {
 	return string(buf)
 }
 
-// Stashed early frames older than pendingTTL are discarded, not delivered.
-func TestSession_Stash_ExpiresAfterTTL(t *testing.T) {
+// Protocol v2 has no pending channels or pending packet buffers: frames
+// arriving before the local OpenChannel are immediately dropped and session
+// flow-control credit is returned so the session never stalls.
+func TestSession_NoPending_EarlyFramesDropped(t *testing.T) {
 	s1, s2, cleanup := createTCPSessionPair(t)
 	defer cleanup()
 
-	a, _ := s1.OpenChannel("ttl")
-	a.Write([]byte("stale"))
+	a, _ := s1.OpenChannel("early")
+	if _, err := a.Write([]byte("stale")); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(50 * time.Millisecond)
 
-	s2.channelsMu.Lock()
-	q := s2.pending[func() uint32 { id, _ := stringToUint32("ttl"); return id }()]
-	if q == nil {
-		s2.channelsMu.Unlock()
-		t.Fatal("frame was not stashed")
+	if e := s2.unknownChannelErrors.Load(); e != 1 {
+		t.Fatalf("expected 1 unknownChannelError for dropped early frame, got %d", e)
 	}
-	q.expires = time.Now().Add(-time.Second) // simulate pendingTTL passing
-	s2.channelsMu.Unlock()
 
-	b, _ := s2.OpenChannel("ttl")
-	a.Write([]byte("fresh"))
+	b, _ := s2.OpenChannel("early")
+	if _, err := a.Write([]byte("fresh")); err != nil {
+		t.Fatal(err)
+	}
 	if got := readN(t, b, 5); got != "fresh" {
 		t.Fatalf("got %q, want only post-open data", got)
 	}
-	s2.channelsMu.Lock()
-	defer s2.channelsMu.Unlock()
-	if len(s2.pending) != 0 || s2.pendingBytes != 0 {
-		t.Fatalf("stash not released: %d queues, %d bytes", len(s2.pending), s2.pendingBytes)
-	}
 }
 
-// A retransmit arriving after a reliable channel is fully closed must not be
-// stashed and handed to a later channel that reuses the same label.
+// A retransmit arriving after a reliable channel is fully closed must be
+// dropped without counting as an unknown-channel error and must never leak
+// into a later channel that reuses the same label.
 func TestReliable_LateFrames_NotDeliveredToReopenedChannel(t *testing.T) {
 	s1, s2, cleanup := createReliableTCPSessionPair(t)
 	defer cleanup()
@@ -84,14 +80,8 @@ func TestReliable_LateFrames_NotDeliveredToReopenedChannel(t *testing.T) {
 	}
 	time.Sleep(100 * time.Millisecond)
 
-	s2.channelsMu.Lock()
-	n := len(s2.pending)
-	s2.channelsMu.Unlock()
-	if n != 0 {
-		t.Fatal("late frame was stashed")
-	}
 	if e := s2.unknownChannelErrors.Load(); e != 0 {
-		t.Fatalf("late frame counted as unknown-channel error (%d)", e)
+		t.Fatalf("late reliable frame counted as unknown-channel error (%d)", e)
 	}
 
 	a2, _ := s1.OpenChannel("late")
@@ -99,24 +89,5 @@ func TestReliable_LateFrames_NotDeliveredToReopenedChannel(t *testing.T) {
 	a2.Write([]byte("fresh"))
 	if got := readN(t, b2, 5); got != "fresh" {
 		t.Fatalf("reopened channel got %q, want %q", got, "fresh")
-	}
-}
-
-// A Config literal that leaves the stash fields at zero must still buffer
-// early frames (zero means "use the default", not "disabled").
-func TestSession_Stash_ZeroValueConfigUsesDefaults(t *testing.T) {
-	c1, c2 := net.Pipe()
-	s1 := NewSession(c1, &Config{})
-	s2 := NewSession(c2, &Config{})
-	defer s1.Close()
-	defer s2.Close()
-
-	a, _ := s1.OpenChannel("zero")
-	a.Write([]byte("early"))
-	time.Sleep(50 * time.Millisecond) // arrives before s2 opens the channel
-
-	b, _ := s2.OpenChannel("zero")
-	if got := readN(t, b, 5); got != "early" {
-		t.Fatalf("got %q, want early data delivered", got)
 	}
 }

@@ -371,22 +371,24 @@ func TestPacketListener_OutOfOrder_Assembly(t *testing.T) {
 
 	ch, _ := sess.OpenChannel("order")
 
-	// Synthesize two DATA frames manually:
+	// Synthesize two v2 DATA frames manually (25-byte header):
 	// Frame 1: Offset 0..4 ("AAAA")
-	f1 := make([]byte, 17+4)
-	binary.BigEndian.PutUint32(f1[0:4], 4) // length: 4
-	f1[4] = FLG_DATA
-	binary.BigEndian.PutUint32(f1[5:9], ch.id) // <--- Correct 4-byte uint32 channel ID
-	binary.BigEndian.PutUint64(f1[9:17], 0)    // offset: 0
-	copy(f1[17:], "AAAA")
+	f1 := make([]byte, FrameHeaderLen+4)
+	binary.BigEndian.PutUint32(f1[0:4], 4)     // length: 4
+	binary.BigEndian.PutUint64(f1[4:12], 0)    // sessionID: 0 (raw NewSession)
+	f1[12] = FLG_DATA                          // flag
+	binary.BigEndian.PutUint32(f1[13:17], ch.id)
+	binary.BigEndian.PutUint64(f1[17:25], 0)   // offset: 0
+	copy(f1[FrameHeaderLen:], "AAAA")
 
 	// Frame 2: Offset 4..8 ("BBBB")
-	f2 := make([]byte, 17+4)
-	binary.BigEndian.PutUint32(f2[0:4], 4) // length: 4
-	f2[4] = FLG_DATA
-	binary.BigEndian.PutUint32(f2[5:9], ch.id) // <--- Correct 4-byte uint32 channel ID
-	binary.BigEndian.PutUint64(f2[9:17], 4)    // offset: 4
-	copy(f2[17:], "BBBB")
+	f2 := make([]byte, FrameHeaderLen+4)
+	binary.BigEndian.PutUint32(f2[0:4], 4)     // length: 4
+	binary.BigEndian.PutUint64(f2[4:12], 0)    // sessionID: 0 (raw NewSession)
+	f2[12] = FLG_DATA                          // flag
+	binary.BigEndian.PutUint32(f2[13:17], ch.id)
+	binary.BigEndian.PutUint64(f2[17:25], 4)   // offset: 4
+	copy(f2[FrameHeaderLen:], "BBBB")
 
 	// Feed Frame 2 FIRST (out of order), then Frame 1
 	p2 := defaultAllocator.Get(len(f2))
@@ -484,6 +486,193 @@ func TestPacketListener_Close_CleansUpPeerConns(t *testing.T) {
 
 	if remainingPeers != 0 {
 		t.Fatalf("peerConns leaked: %d still registered after close", remainingPeers)
+	}
+}
+
+// simIPClientConn is an in-memory connected datagram net.Conn sharing a single
+// pipePacketConn (simulating multiple client sessions originating from the
+// exact same Raw IP address 10.0.0.2).
+type simIPClientConn struct {
+	pc     *pipePacketConn
+	target net.Addr
+	in     chan []byte
+	die    chan struct{}
+	once   sync.Once
+}
+
+func (c *simIPClientConn) Read(b []byte) (int, error) {
+	select {
+	case <-c.die:
+		return 0, io.ErrClosedPipe
+	case pkt := <-c.in:
+		return copy(b, pkt), nil
+	}
+}
+func (c *simIPClientConn) Write(b []byte) (int, error)       { return c.pc.WriteTo(b, c.target) }
+func (c *simIPClientConn) Close() error                      { c.once.Do(func() { close(c.die) }); return nil }
+func (c *simIPClientConn) LocalAddr() net.Addr               { return c.pc.LocalAddr() }
+func (c *simIPClientConn) RemoteAddr() net.Addr              { return c.target }
+func (c *simIPClientConn) SetDeadline(t time.Time) error     { return nil }
+func (c *simIPClientConn) SetReadDeadline(t time.Time) error { return nil }
+func (c *simIPClientConn) SetWriteDeadline(t time.Time) error { return nil }
+
+// Verifies v2 SessionID-based packetSubConn bridging:
+// 1. Multiple sessions sharing the EXACT same source IP (e.g. Raw IP behind NAT)
+//    are cleanly routed by SessionID rather than IP.
+// 2. Stray packets with unknown SessionIDs do not allocate packetSubConns.
+func TestPacketListener_SessionID_SameIPMultiplexing_And_SpoofResistance(t *testing.T) {
+	srvPconn, cliPconn := newSimulatedIPPair()
+	defer srvPconn.Close()
+	defer cliPconn.Close()
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.RetransmitTimeout = 30 * time.Millisecond
+
+	ln, err := ListenPacket(srvPconn, 1480, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Inject 50 stray packets with unknown SessionIDs from the peer IP:
+	// must NOT allocate any packetSubConn entries.
+	for i := uint64(1); i <= 50; i++ {
+		pkt := make([]byte, FrameHeaderLen+4)
+		binary.BigEndian.PutUint32(pkt[0:4], 4)
+		binary.BigEndian.PutUint64(pkt[4:12], 0xDEAD0000+i)
+		pkt[12] = FLG_DATA
+		_, _ = cliPconn.WriteTo(pkt, srvPconn.LocalAddr())
+	}
+	time.Sleep(20 * time.Millisecond)
+	ln.peerMu.RLock()
+	if n := len(ln.peerConns); n != 0 {
+		ln.peerMu.RUnlock()
+		t.Fatalf("stray packets allocated %d packetSubConns", n)
+	}
+	ln.peerMu.RUnlock()
+
+	// Multiplex TWO independent sessions over the exact same simulated Raw IP address
+	// (10.0.0.2 -> 10.0.0.1).
+	cc1 := &simIPClientConn{pc: cliPconn, target: srvPconn.LocalAddr(), in: make(chan []byte, 64), die: make(chan struct{})}
+	cc2 := &simIPClientConn{pc: cliPconn, target: srvPconn.LocalAddr(), in: make(chan []byte, 64), die: make(chan struct{})}
+	defer cc1.Close()
+	defer cc2.Close()
+
+	var routeMu sync.RWMutex
+	routes := make(map[uint64]*simIPClientConn)
+	var pendingHandshake atomic.Pointer[simIPClientConn]
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, _, err := cliPconn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			// Responder handshake starts with uint16(ResponderPayloadLen) = 127
+			if n == 2+ResponderPayloadLen && int(binary.BigEndian.Uint16(pkt[0:2])) == ResponderPayloadLen && pkt[2] == PROTOCOL_VERSION {
+				sid := binary.BigEndian.Uint64(pkt[3:11])
+				if hc := pendingHandshake.Load(); hc != nil {
+					routeMu.Lock()
+					routes[sid] = hc
+					routeMu.Unlock()
+					hc.in <- pkt
+				}
+				continue
+			}
+			if n < FrameHeaderLen {
+				continue
+			}
+			sid := binary.BigEndian.Uint64(pkt[4:12])
+			routeMu.RLock()
+			dst := routes[sid]
+			routeMu.RUnlock()
+			if dst != nil {
+				dst.in <- pkt
+			}
+		}
+	}()
+
+	pendingHandshake.Store(cc1)
+	cli1, err := DialConfig(cc1, cfg)
+	if err != nil {
+		t.Fatalf("cli1 Dial failed: %v", err)
+	}
+	defer cli1.Close()
+	srv1, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv1.Close()
+
+	pendingHandshake.Store(cc2)
+	cli2, err := DialConfig(cc2, cfg)
+	if err != nil {
+		t.Fatalf("cli2 Dial failed: %v", err)
+	}
+	defer cli2.Close()
+	srv2, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv2.Close()
+
+	if cli1.ID() == cli2.ID() {
+		t.Fatal("two sessions received identical SessionID")
+	}
+
+	s1Ch, _ := srv1.OpenChannel("sameip")
+	c1Ch, _ := cli1.OpenChannel("sameip")
+	s2Ch, _ := srv2.OpenChannel("sameip")
+	c2Ch, _ := cli2.OpenChannel("sameip")
+
+	go c1Ch.Write([]byte("from-session-1"))
+	go c2Ch.Write([]byte("from-session-2"))
+
+	b1 := make([]byte, 14)
+	b2 := make([]byte, 14)
+	if _, err := io.ReadFull(s1Ch, b1); err != nil || string(b1) != "from-session-1" {
+		t.Fatalf("srv1 got %q, err=%v", b1, err)
+	}
+	if _, err := io.ReadFull(s2Ch, b2); err != nil || string(b2) != "from-session-2" {
+		t.Fatalf("srv2 got %q, err=%v", b2, err)
+	}
+}
+
+func TestPacketListener_ServerToClient_MultiWindowFlowControl(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.RetransmitTimeout = 30 * time.Millisecond
+	cfg.InitialStreamWindow = 64 * 1024
+	cfg.InitialSessionWindow = 128 * 1024
+
+	_, srv, cli, cleanup := createUDPSessionPair(t, 1400, cfg)
+	defer cleanup()
+
+	chSrv, _ := srv.OpenChannel("winupd")
+	chCli, _ := cli.OpenChannel("winupd")
+
+	// 512 KB > 128 KB session window: requires multiple FLG_UPD frames processed by server's datagramReadLoop.
+	payload := make([]byte, 512*1024)
+	_, _ = rand.Read(payload)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := chSrv.Write(payload)
+		done <- err
+	}()
+
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(chCli, got); err != nil {
+		t.Fatalf("client ReadFull failed: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("server Write failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("payload mismatch")
 	}
 }
 
