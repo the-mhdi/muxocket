@@ -39,10 +39,13 @@ const (
 	MinInitiatorHandshakeLen = 141
 	MaxHandshakeLen          = 512
 	ResponderPayloadLen      = 127
+
+	maxConcurrentStreamHandshakes = 256
+	maxConcurrentPacketHandshakes = 64
 )
 
 // Listener implements net.Listener-like session acceptance for both stream (TCP/Unix)
-// and packet (UDP/Raw IP) transports.
+// and packet (UDP/Raw IP/Ethernet/etc.) transports.
 type Listener struct {
 	ln      net.Listener
 	pconn   net.PacketConn // Set if created via ListenPacket
@@ -62,13 +65,15 @@ type Listener struct {
 	peerMu    sync.RWMutex
 	peerConns map[uint64]*packetSubConn
 
-	acceptChan chan *Session
+	acceptChan   chan *Session
+	handshakeSem chan struct{}
 
 	mtu int
 
-	acceptOnce sync.Once
-	acceptErr  atomic.Value
-	acceptDone chan struct{}
+	acceptOnce     sync.Once
+	acceptDoneOnce sync.Once
+	acceptErr      atomic.Value
+	acceptDone     chan struct{}
 
 	die       chan struct{}
 	closeOnce sync.Once
@@ -78,6 +83,7 @@ type Listener struct {
 type activeSession struct {
 	id                  uint64
 	session             *Session
+	resumeMu            sync.Mutex
 	nonce               atomic.Uint32
 	initiatorPublicKey  [ed25519.PublicKeySize]byte
 	responderPrivateKey [ed25519.PrivateKeySize]byte
@@ -85,21 +91,51 @@ type activeSession struct {
 
 // Listen creates a stream-oriented listener (TCP, Unix domain sockets).
 func Listen(listener net.Listener, config *Config) (*Listener, error) {
+	var cfg *Config
 	if config == nil {
-		config = DefaultConfig()
+		cfg = DefaultConfig()
+	} else {
+		c := *config
+		cfg = &c
 	}
 
 	return &Listener{
 		ln:                        listener,
-		sessionConfig:             config,
+		sessionConfig:             cfg,
 		handshakeTimeout:          10 * time.Second,
 		AllowConnectionResumption: true,
-		ConnectionResumeTimeout:   config.ConnectionResumeTimeout,
+		ConnectionResumeTimeout:   cfg.ConnectionResumeTimeout,
 		sessions:                  make(map[uint64]*activeSession),
 		acceptChan:                make(chan *Session, 64),
+		handshakeSem:              make(chan struct{}, maxConcurrentStreamHandshakes),
 		acceptDone:                make(chan struct{}),
 		die:                       make(chan struct{}),
 	}, nil
+}
+
+func (ln *Listener) effectiveSessionConfig() *Config {
+	var cfg Config
+	if ln.sessionConfig != nil {
+		cfg = *ln.sessionConfig
+	} else {
+		cfg = *DefaultConfig()
+	}
+	cfg.AllowConnectionResumption = ln.AllowConnectionResumption
+	if ln.ConnectionResumeTimeout > 0 {
+		cfg.ConnectionResumeTimeout = ln.ConnectionResumeTimeout
+	}
+	return &cfg
+}
+
+func (ln *Listener) finishAccept(err error) {
+	if err != nil {
+		ln.acceptErr.Store(err)
+	}
+	ln.acceptDoneOnce.Do(func() {
+		if ln.acceptDone != nil {
+			close(ln.acceptDone)
+		}
+	})
 }
 
 func (ln *Listener) Close() error {
@@ -181,12 +217,23 @@ func (ln *Listener) streamAcceptLoop() {
 				time.Sleep(backoff)
 				continue
 			}
-			ln.acceptErr.Store(err)
-			close(ln.acceptDone)
+			ln.finishAccept(err)
 			return
 		}
 		backoff = 0
-		go ln.handleIncomingStreamConn(conn)
+		if ln.handshakeSem != nil {
+			select {
+			case ln.handshakeSem <- struct{}{}:
+				go func(c net.Conn) {
+					defer func() { <-ln.handshakeSem }()
+					ln.handleIncomingStreamConn(c)
+				}(conn)
+			default:
+				_ = conn.Close()
+			}
+		} else {
+			go ln.handleIncomingStreamConn(conn)
+		}
 	}
 }
 
@@ -210,6 +257,10 @@ func (ln *Listener) handleIncomingStreamConn(conn net.Conn) {
 	}
 }
 
+// verifyHandshakePayload parses and cryptographically verifies an initiator
+// handshake. For resumption, it checks the key, signature, and preliminary
+// nonce without mutating session.nonce; the caller commits the nonce under
+// session.resumeMu to preserve strict ordering.
 func (ln *Listener) verifyHandshakePayload(payload []byte) (*initiatorHandshakeMessage, *activeSession, bool, error) {
 	parsedMsg, err := parseInitiatorHandshakeMessage(payload)
 	if err != nil {
@@ -243,16 +294,6 @@ func (ln *Listener) verifyHandshakePayload(payload []byte) (*initiatorHandshakeM
 
 		if !ed25519.Verify(session.initiatorPublicKey[:], signedData, parsedMsg.Signature) {
 			return nil, nil, false, ErrInvalidSignature
-		}
-
-		for {
-			cur := session.nonce.Load()
-			if uint32(parsedMsg.Nonce) <= cur {
-				return nil, nil, false, ErrInvalidNonce
-			}
-			if session.nonce.CompareAndSwap(cur, uint32(parsedMsg.Nonce)) {
-				break
-			}
 		}
 
 		return parsedMsg, session, true, nil
@@ -329,6 +370,16 @@ func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
 	}
 
 	if isResumption {
+		session.resumeMu.Lock()
+		defer session.resumeMu.Unlock()
+
+		if session.session.isClosed() {
+			return nil, false, ErrSessionNotFound
+		}
+		if uint32(parsedMsg.Nonce) <= session.nonce.Load() {
+			return nil, false, ErrInvalidNonce
+		}
+
 		res, err := ln.buildResponderHandshake(session.id, parsedMsg.Nonce, session.responderPrivateKey[:], buf[:length])
 		if err != nil {
 			return nil, false, err
@@ -336,12 +387,18 @@ func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
 		if _, err := conn.Write(res); err != nil {
 			return nil, false, err
 		}
+		session.nonce.Store(uint32(parsedMsg.Nonce))
 		ln.resumeSession(session, conn)
 		return session, true, nil
 	}
 
 	sid := ln.nextSessionID()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, false, err
+	}
+
+	auth, err := deriveSessionAuth(priv, parsedMsg.PublicKey, sid, false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -355,7 +412,7 @@ func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
 		return nil, false, err
 	}
 
-	s := NewSessionWithID(conn, ln.sessionConfig, sid)
+	s := newSession(conn, ln.effectiveSessionConfig(), sid, auth)
 	activeSess := ln.newActiveSession(sid, s, parsedMsg.PublicKey, priv)
 	return activeSess, false, nil
 }
@@ -496,7 +553,7 @@ func parseInitiatorHandshakeMessage(data []byte) (*initiatorHandshakeMessage, er
 
 	msg.signatureLen = data[pubKeyEnd]
 	sigEnd := pubKeyEnd + 1 + int(msg.signatureLen)
-	if len(data) < sigEnd {
+	if len(data) != sigEnd {
 		return nil, errors.New("malformed handshake: signature out of bounds")
 	}
 	msg.Signature = data[pubKeyEnd+1 : sigEnd]
@@ -546,7 +603,7 @@ func parseResponderHandshakeMessage(data []byte) (*responderHandshakeMessage, er
 
 	msg.signatureLen = data[pubEnd]
 	sigEnd := pubEnd + 1 + int(msg.signatureLen)
-	if len(data) < sigEnd {
+	if len(data) != sigEnd {
 		return nil, errors.New("malformed responder handshake: signature out of bounds")
 	}
 	msg.Signature = data[pubEnd+1 : sigEnd]

@@ -147,19 +147,27 @@ func (ws *writeScheduler) compactAndResolveControlFrames(b *batchState, n int) i
 		case *StreamFlow:
 			delta := m.unflushed.Swap(0)
 			m.updPending.Store(false)
-			if delta <= 0 {
+			if delta <= 0 && f.offset == 0 {
 				releaseFrame(f)
 				continue
 			}
+			if delta < 0 {
+				delta = 0
+			}
 			f.length = uint32(delta)
+			f.offset = m.totalRead.Load()
 		case *SessionFlow:
 			delta := m.unflushed.Swap(0)
 			m.updPending.Store(false)
-			if delta <= 0 {
+			if delta <= 0 && f.offset == 0 {
 				releaseFrame(f)
 				continue
 			}
+			if delta < 0 {
+				delta = 0
+			}
 			f.length = uint32(delta)
+			f.offset = m.totalRead.Load()
 		}
 
 		merged := false
@@ -177,6 +185,9 @@ func (ws *writeScheduler) compactAndResolveControlFrames(b *batchState, n int) i
 			for j := 0; j < outIdx; j++ {
 				if b.frames[j].flag == FLG_UPD && b.frames[j].chID == f.chID {
 					b.frames[j].length += f.length
+					if f.offset > b.frames[j].offset {
+						b.frames[j].offset = f.offset
+					}
 					merged = true
 					break
 				}
@@ -345,7 +356,7 @@ func (ws *writeScheduler) finalFlush(b *batchState) {
 	if ws.session.goAwayRecv.Load() {
 		return
 	}
-	b.frames[0] = writeFrame{flag: FLG_GOAWAY}
+	b.frames[0] = writeFrame{flag: FLG_GOAWAY, offset: ws.session.auth.txGoAway}
 	_ = ws.writeBatch(b, writer, 1)
 }
 

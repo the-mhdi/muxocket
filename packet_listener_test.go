@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1071,7 +1072,15 @@ func BenchmarkPacketSubConn_ReadWrite(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			p := defaultAllocator.Get(len(payload))
 			copy(*p, payload)
-			if err := subConn.feed(p); err != nil {
+			for {
+				err := subConn.feed(p)
+				if err == nil {
+					break
+				}
+				if err == io.ErrShortBuffer {
+					runtime.Gosched()
+					continue
+				}
 				defaultAllocator.Put(p)
 				return
 			}

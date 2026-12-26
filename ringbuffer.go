@@ -1,6 +1,7 @@
 package muxocket
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -10,54 +11,48 @@ const (
 	MinChunkCap     = 8        // minimum slots per chunk
 	MaxChunkCap     = 64 << 10 // max slots in a chunk
 	MaxRecycleSlots = 1 << 10  // max slots allowed in free-list
+
+	ringClosed int32 = -1 << 30
 )
 
 type cacheLinePad struct {
-	_ [128 - unsafe.Sizeof(uint64(0))%128]byte
+	_ [64]byte
 }
 
 type RingBuffer struct {
-	//Consumer Private Cacheline
-	cChunk     *chunk
-	cHead      uint64
-	cachedTail uint64
-	popped     uint64
-	_          cacheLinePad
-
-	//Shared Atomic Total Popped
-	totalPopped uint64
+	// Consumer Private Cacheline
+	cChunk      *chunk
+	cHead       uint64
+	cachedTail  uint64
+	popped      uint64
+	totalPopped uint64 // atomic; written only by consumer
 	_           cacheLinePad
 
-	//Recycled Chunk Free-List
+	// Recycled Chunk Free-List (shared between consumer & producer)
 	freeChunk unsafe.Pointer // *chunk
 	_         cacheLinePad
 
 	// Producer Private Cacheline
-	pChunk *chunk
-	pushed uint64
-	_      cacheLinePad
-
-	//Shared Atomic Total Pushed
-	totalPushed uint64
+	pChunk      *chunk
+	pushed      uint64
+	totalPushed uint64       // atomic; written only by producer
+	state       atomic.Int32 // >= 0: active Push count; < 0: closed (ringClosed + active)
 	_           cacheLinePad
 }
 
 // slot is exactly 32 bytes
-// Guaranteed zero cache line splitting across all 64-bit architectures.
 type slot struct {
-	buf  []byte  // 24B: Data uintptr (8B), Len int (8B), Cap int (8B)
-	head *[]byte //  8B: Pointer to buffer
+	buf  []byte  // 24B
+	head *[]byte //  8B
 }
 
 type chunk struct {
 	slots []slot
 	cap   uint64
+	_     cacheLinePad
 
-	_    cacheLinePad
 	tail uint64
-
 	next unsafe.Pointer // *chunk
-	_    cacheLinePad
 }
 
 var chunkPool = sync.Pool{
@@ -100,8 +95,35 @@ func recycleChunk(c *chunk) {
 	}
 }
 
-// Close recycles the ring buffer's chunks to the chunk pool.
+// Close safely synchronizes with any concurrent Push(), drains any remaining
+// unconsumed buffers back to defaultAllocator, and recycles chunks to chunkPool.
+// Must be called with consumer exclusivity (e.g. under readMu).
 func (r *RingBuffer) Close() {
+	for {
+		s := r.state.Load()
+		if s < 0 {
+			return // already closed
+		}
+		if r.state.CompareAndSwap(s, s+ringClosed) {
+			break
+		}
+	}
+	// Wait for any in-flight Push() that entered before Close() to finish.
+	for r.state.Load() != ringClosed {
+		runtime.Gosched()
+	}
+
+	// Drain any remaining unpopped buffers so no pooled slabs are leaked.
+	for {
+		_, head, ok := r.Pop()
+		if !ok {
+			break
+		}
+		if head != nil {
+			_ = defaultAllocator.Put(head)
+		}
+	}
+
 	freePtr := atomic.SwapPointer(&r.freeChunk, nil)
 	if freePtr != nil {
 		recycleChunk((*chunk)(freePtr))
@@ -134,12 +156,23 @@ func (r *RingBuffer) Length() int {
 }
 
 func (r *RingBuffer) Push(buf []byte, head *[]byte) {
+	if !r.TryPush(buf, head, 0) && head != nil {
+		_ = defaultAllocator.Put(head)
+	}
+}
+
+// TryPush pushes an item if the ring is open and (when maxItems > 0) below
+// maxItems. Returns false without taking ownership of head on failure.
+func (r *RingBuffer) TryPush(buf []byte, head *[]byte, maxItems int) bool {
+	if r.state.Add(1) < 0 {
+		r.state.Add(-1)
+		return false
+	}
+
 	pc := r.pChunk
-	if pc == nil {
-		if head != nil {
-			_ = defaultAllocator.Put(head)
-		}
-		return
+	if pc == nil || (maxItems > 0 && r.Length() >= maxItems) {
+		r.state.Add(-1)
+		return false
 	}
 
 	if pc.tail >= pc.cap {
@@ -153,13 +186,9 @@ func (r *RingBuffer) Push(buf []byte, head *[]byte) {
 			}
 			next = newChunk(MinChunkCap)
 		} else {
-			// Backlog exists: reuse free-list chunk or allocate larger
 			freePtr := atomic.SwapPointer(&r.freeChunk, nil)
 			if freePtr != nil {
 				next = (*chunk)(freePtr)
-				for i := range next.slots {
-					next.slots[i] = slot{}
-				}
 				next.tail = 0
 				next.next = nil
 			} else {
@@ -188,6 +217,9 @@ func (r *RingBuffer) Push(buf []byte, head *[]byte) {
 
 	r.pushed++
 	atomic.StoreUint64(&r.totalPushed, r.pushed)
+
+	r.state.Add(-1)
+	return true
 }
 
 // Pop is called ONLY by the Consumer goroutine.
@@ -204,7 +236,6 @@ func (r *RingBuffer) Pop() (buf []byte, head *[]byte, ok bool) {
 				if r.cHead >= cc.cap {
 					nextPtr := atomic.LoadPointer(&cc.next)
 					if nextPtr != nil {
-						// Only retain chunks in free-list if <= MaxRecycleSlots
 						if cc.cap <= MaxRecycleSlots {
 							prev := atomic.SwapPointer(&r.freeChunk, unsafe.Pointer(cc))
 							if prev != nil {
@@ -298,8 +329,6 @@ func (r *RingBuffer) PartialRead(b []byte) (n int, drainedBuf *[]byte) {
 	return n, drainedBuf
 }
 
-// peekSlot returns the consumer's current slot, or nil if the ring is empty.
-// Consumer only.
 func (r *RingBuffer) peekSlot() *slot {
 	cc := r.cChunk
 	if cc == nil {
@@ -342,11 +371,6 @@ func (r *RingBuffer) popSlot(s *slot) *[]byte {
 	return head
 }
 
-// Peek returns the unread bytes of the oldest buffer without copying them.
-// If that buffer is empty it is removed and returned as drained (buf is nil),
-// so the caller can recycle it and call Peek again. ok is false when the ring
-// is empty. The returned slice stays valid until Advance consumes it.
-// Consumer only.
 func (r *RingBuffer) Peek() (buf []byte, drained *[]byte, ok bool) {
 	s := r.peekSlot()
 	if s == nil {
@@ -358,8 +382,6 @@ func (r *RingBuffer) Peek() (buf []byte, drained *[]byte, ok bool) {
 	return s.buf, nil, true
 }
 
-// Advance consumes n bytes of the buffer returned by Peek. When the buffer is
-// fully consumed it is removed and returned for recycling. Consumer only.
 func (r *RingBuffer) Advance(n int) (drained *[]byte) {
 	s := r.peekSlot()
 	if s == nil {

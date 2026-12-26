@@ -29,8 +29,9 @@ type Channel struct {
 	id      uint32
 	session *Session
 
-	ring   RingBuffer
-	notify chan struct{}
+	ring      RingBuffer
+	ringBytes atomic.Int64
+	notify    chan struct{}
 
 	waitState atomic.Uint32
 	readMu    sync.Mutex
@@ -48,6 +49,7 @@ type Channel struct {
 	writeClosed  atomic.Bool
 	finQueued    atomic.Bool
 	resetByPeer  atomic.Bool
+	finalized    atomic.Bool
 	lastRst      atomic.Int64
 	closeTimer   atomic.Pointer[time.Timer]
 	writeOnce    sync.Once
@@ -55,16 +57,20 @@ type Channel struct {
 	done         chan struct{}
 
 	// Reliability Engine (ARQ & In-Order Reassembly)
-	writeOffset  uint64
-	readOffset   uint64
-	unackedMu    sync.Mutex
-	unacked      []*unackedFrame
+	writeOffset   uint64
+	readOffset    uint64
+	unackedMu     sync.Mutex
+	unacked       []*unackedFrame
+	unackedHead   int
+	unackedClosed bool
+	inARQ         bool
+
 	reorderMu    sync.Mutex
 	reorderMap   map[uint64]*reorderFrame
+	reorderBytes uint64
 	finOffset    uint64
 	reorderPeak  int
 	hasFin       bool
-	inARQ        bool
 	relCleaned   bool
 
 	// Coalesced ACK state
@@ -76,6 +82,27 @@ type Channel struct {
 
 func (c *Channel) maxReorderBytes() uint64 {
 	return uint64(c.session.config.InitialStreamWindow) * 2
+}
+
+func (c *Channel) maxReorderEntries() int {
+	m := int(c.maxReorderBytes()/uint64(c.session.config.MaxFrameDataSize)) * 4
+	if m < 256 {
+		m = 256
+	}
+	return m
+}
+
+func (c *Channel) maxRecvBytes() int64 {
+	m := int64(c.session.config.InitialStreamWindow) * 2
+	minM := int64(c.session.config.MaxFrameDataSize) * 4
+	if m < minM {
+		m = minM
+	}
+	return m
+}
+
+func (c *Channel) unackedLenLocked() int {
+	return len(c.unacked) - c.unackedHead
 }
 
 func newChannel(id uint32, session *Session) *Channel {
@@ -153,9 +180,15 @@ func (c *Channel) queueDataLocked(pBuf *[]byte, sz int32) error {
 
 	var uf *unackedFrame
 	if c.session.config.Reliability {
+		c.unackedMu.Lock()
+		if c.unackedClosed || c.session.isClosed() {
+			c.unackedMu.Unlock()
+			_ = defaultAllocator.Put(pBuf)
+			c.flow.Refund(sz)
+			return c.writeErr()
+		}
 		uf = newUnackedFrame(pBuf, currOffset, uint32(sz), false, 2)
 		frame.meta = uf
-		c.unackedMu.Lock()
 		c.unacked = append(c.unacked, uf)
 		if !c.inARQ {
 			c.inARQ = true
@@ -164,13 +197,16 @@ func (c *Channel) queueDataLocked(pBuf *[]byte, sz int32) error {
 		c.unackedMu.Unlock()
 	}
 
-	if err := c.session.writeDataFrame(frame); err != nil {
+	if err := c.session.writeChannelDataFrame(frame, c.closeChan); err != nil {
 		if uf != nil {
 			uf.release()
 		} else {
 			_ = defaultAllocator.Put(pBuf)
 		}
 		c.flow.Refund(sz)
+		if err == io.ErrClosedPipe {
+			return c.writeErr()
+		}
 		return err
 	}
 	return nil
@@ -211,6 +247,7 @@ func (c *Channel) Read(b []byte) (int, error) {
 		}
 
 		if totalRead > 0 {
+			c.ringBytes.Add(-int64(totalRead))
 			c.flow.OnRead(totalRead)
 			return totalRead, nil
 		}
@@ -254,6 +291,7 @@ func (c *Channel) Read(b []byte) (int, error) {
 				}
 				break
 			}
+			c.ringBytes.Add(-int64(totalRead))
 			c.flow.OnRead(totalRead)
 			return totalRead, nil
 		}
@@ -275,6 +313,7 @@ func (c *Channel) Read(b []byte) (int, error) {
 		select {
 		case <-c.notify:
 		case <-c.closeChan:
+			c.waitState.Store(stateIdle)
 			return 0, io.ErrClosedPipe
 		}
 		c.waitState.Store(stateIdle)
@@ -346,6 +385,9 @@ func (c *Channel) sendFromRead(pBuf *[]byte, n int) (sent int, keep bool, err er
 	for sent < n {
 		sz, err := c.flow.AcquireCredits(int32(n - sent))
 		if err != nil {
+			if err == io.ErrClosedPipe {
+				err = c.writeErr()
+			}
 			return sent, keep, err
 		}
 		var fb *[]byte
@@ -391,11 +433,18 @@ func (c *Channel) WriteTo(w io.Writer) (int64, error) {
 				continue
 			}
 			n, err := w.Write(buf)
+			if n < 0 {
+				return total, io.ErrShortWrite
+			}
+			if n > len(buf) {
+				n = len(buf)
+			}
 			if n > 0 {
 				total += int64(n)
 				if d := c.ring.Advance(n); d != nil {
 					_ = defaultAllocator.Put(d)
 				}
+				c.ringBytes.Add(-int64(n))
 				c.flow.OnRead(n)
 			}
 			if err != nil {
@@ -494,13 +543,10 @@ func (c *Channel) scheduleDelayedAck(offset uint64) {
 		return
 	}
 
-	// Fast path: If the receive ring already has more data queued,
-	// the next packet will trigger an ACK; skip arming the timer.
 	if c.ring.Length() > 0 {
 		return
 	}
 
-	// Zero-alloc timer reuse:
 	if t := c.ackTimer.Load(); t != nil {
 		t.Reset(interval)
 		return
@@ -508,6 +554,10 @@ func (c *Channel) scheduleDelayedAck(offset uint64) {
 
 	t := time.AfterFunc(interval, func() {
 		c.reorderMu.Lock()
+		if c.relCleaned {
+			c.reorderMu.Unlock()
+			return
+		}
 		curOffset := c.cumulativeAckLocked()
 		c.reorderMu.Unlock()
 		c.sendAck(curOffset)
@@ -527,24 +577,21 @@ func (c *Channel) onAck(ackOffset uint64) {
 		}
 	}()
 
-	idx := 0
-	for idx < len(c.unacked) {
-		f := c.unacked[idx]
+	head := c.unackedHead
+	total := len(c.unacked)
+	for head < total {
+		f := c.unacked[head]
 		if f.end() <= ackOffset {
 			f.release()
-			c.unacked[idx] = nil
-			idx++
+			c.unacked[head] = nil
+			head++
 		} else {
 			break
 		}
 	}
-	if idx > 0 {
-		n := copy(c.unacked, c.unacked[idx:])
-		for i := n; i < len(c.unacked); i++ {
-			c.unacked[i] = nil
-		}
-		c.unacked = c.unacked[:n]
-		if n == 0 {
+	if head != c.unackedHead {
+		c.unackedHead = head
+		if head == total {
 			drained = true
 			if c.inARQ {
 				c.inARQ = false
@@ -552,7 +599,17 @@ func (c *Channel) onAck(ackOffset uint64) {
 			}
 			if cap(c.unacked) > maxRetainedUnacked {
 				c.unacked = nil
+			} else {
+				c.unacked = c.unacked[:0]
 			}
+			c.unackedHead = 0
+		} else if head >= 64 && head*2 >= cap(c.unacked) {
+			n := copy(c.unacked, c.unacked[head:])
+			for i := n; i < total; i++ {
+				c.unacked[i] = nil
+			}
+			c.unacked = c.unacked[:n]
+			c.unackedHead = 0
 		}
 	}
 }
@@ -563,7 +620,7 @@ func (c *Channel) checkRetransmissions(rto time.Duration) {
 
 	c.unackedMu.Lock()
 	now := time.Now()
-	for _, f := range c.unacked {
+	for _, f := range c.unacked[c.unackedHead:] {
 		shift := f.retransmits
 		if shift > 6 {
 			shift = 6
@@ -613,9 +670,14 @@ func (c *Channel) sendRetransmissions(due []*unackedFrame) {
 
 func (c *Channel) retransmitAllUnacked() {
 	c.unackedMu.Lock()
+	active := c.unacked[c.unackedHead:]
+	if len(active) == 0 {
+		c.unackedMu.Unlock()
+		return
+	}
 	now := time.Now()
-	due := make([]*unackedFrame, 0, len(c.unacked))
-	for _, f := range c.unacked {
+	due := make([]*unackedFrame, 0, len(active))
+	for _, f := range active {
 		f.sentAt = now
 		f.retain()
 		due = append(due, f)
@@ -632,8 +694,14 @@ func (c *Channel) feed(buffer *[]byte) error {
 		}
 		return io.ErrClosedPipe
 	}
-
-	c.ring.Push(*buffer, buffer)
+	if c.ringBytes.Load() >= c.maxRecvBytes() {
+		return io.ErrShortBuffer
+	}
+	n := int64(len(*buffer))
+	if !c.ring.TryPush(*buffer, buffer, 0) {
+		return io.ErrClosedPipe
+	}
+	c.ringBytes.Add(n)
 
 	if c.waitState.Load() == stateWaiting {
 		c.wakeReader()
@@ -651,8 +719,20 @@ func (c *Channel) feedPayload(payload []byte, head *[]byte) error {
 		}
 		return io.ErrClosedPipe
 	}
-
-	c.ring.Push(payload, head)
+	if c.ringBytes.Load() >= c.maxRecvBytes() {
+		if head != nil {
+			_ = defaultAllocator.Put(head)
+		}
+		return io.ErrShortBuffer
+	}
+	n := int64(len(payload))
+	if !c.ring.TryPush(payload, head, 0) {
+		if head != nil {
+			_ = defaultAllocator.Put(head)
+		}
+		return io.ErrClosedPipe
+	}
+	c.ringBytes.Add(n)
 
 	if c.waitState.Load() == stateWaiting {
 		c.wakeReader()
@@ -678,7 +758,21 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 		c.sendAck(c.cumulativeAckLocked())
 
 	case offset == c.readOffset:
+		// Receiver-enforced flow-control cap: do not advance readOffset if a
+		// misbehaving peer floods far beyond InitialStreamWindow while app is paused.
+		if !c.closed.Load() && c.ringBytes.Load() >= c.maxRecvBytes() {
+			if head != nil {
+				_ = defaultAllocator.Put(head)
+			}
+			c.sendAck(c.cumulativeAckLocked())
+			break
+		}
+
 		if err := c.feedPayload(payload, head); err != nil {
+			if err == io.ErrShortBuffer {
+				c.sendAck(c.cumulativeAckLocked())
+				break
+			}
 			c.creditSession(length)
 			c.resetPeer(false)
 		}
@@ -689,7 +783,11 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 			if !exists {
 				break
 			}
+			if !c.closed.Load() && c.ringBytes.Load() >= c.maxRecvBytes() {
+				break
+			}
 			delete(c.reorderMap, c.readOffset)
+			c.reorderBytes -= uint64(nextFrame.length)
 			if err := c.feedPayload(nextFrame.payload, nextFrame.head); err != nil {
 				c.creditSession(nextFrame.length)
 			}
@@ -711,7 +809,10 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 		}
 
 	case offset > c.readOffset:
-		if offset-c.readOffset > c.maxReorderBytes() {
+		maxBytes := c.maxReorderBytes()
+		if offset-c.readOffset > maxBytes ||
+			c.reorderBytes+uint64(length) > maxBytes ||
+			len(c.reorderMap) >= c.maxReorderEntries() {
 			if head != nil {
 				_ = defaultAllocator.Put(head)
 			}
@@ -726,6 +827,7 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 				rf.offset = offset
 				rf.length = length
 				c.reorderMap[offset] = rf
+				c.reorderBytes += uint64(length)
 				if len(c.reorderMap) > c.reorderPeak {
 					c.reorderPeak = len(c.reorderMap)
 				}
@@ -797,9 +899,14 @@ func (c *Channel) sendFinLocked() {
 	}
 	var uf *unackedFrame
 	if c.session.config.Reliability {
+		c.unackedMu.Lock()
+		if c.unackedClosed || c.session.isClosed() {
+			c.unackedMu.Unlock()
+			c.finQueued.Store(true)
+			return
+		}
 		uf = newUnackedFrame(nil, frame.offset, 0, true, 2)
 		frame.meta = uf
-		c.unackedMu.Lock()
 		c.unacked = append(c.unacked, uf)
 		if !c.inARQ {
 			c.inARQ = true
@@ -823,10 +930,12 @@ func (c *Channel) Close() error {
 		c.tryDrainRing()
 		if !c.readDone.Load() {
 			c.resetPeer(true)
-			c.armCloseTimer()
 		}
 	})
 	c.maybeFinalize()
+	if !c.finalized.Load() {
+		c.armCloseTimer()
+	}
 	return nil
 }
 
@@ -843,7 +952,7 @@ func (c *Channel) maybeFinalize() {
 		return
 	}
 	c.unackedMu.Lock()
-	pending := len(c.unacked)
+	pending := c.unackedLenLocked()
 	c.unackedMu.Unlock()
 	if pending > 0 {
 		return
@@ -853,10 +962,8 @@ func (c *Channel) maybeFinalize() {
 
 func (c *Channel) finalize() {
 	c.finalizeOnce.Do(func() {
+		c.finalized.Store(true)
 		if t := c.closeTimer.Swap(nil); t != nil {
-			t.Stop()
-		}
-		if t := c.ackTimer.Swap(nil); t != nil {
 			t.Stop()
 		}
 		c.cleanupReliability()
@@ -908,15 +1015,14 @@ func (c *Channel) Label() string {
 }
 
 func (c *Channel) cleanupReliability() {
-	if t := c.ackTimer.Swap(nil); t != nil {
-		t.Stop()
-	}
 	if t := c.closeTimer.Swap(nil); t != nil {
 		t.Stop()
 	}
 	c.unackedMu.Lock()
-	unacked := c.unacked
+	c.unackedClosed = true
+	unacked := c.unacked[c.unackedHead:]
 	c.unacked = nil
+	c.unackedHead = 0
 	if c.inARQ {
 		c.inARQ = false
 		c.session.arqRemove(c)
@@ -937,8 +1043,15 @@ func (c *Channel) cleanupReliability() {
 		reorderPool.Put(f)
 	}
 	c.reorderMap = nil
+	c.reorderBytes = 0
 	c.reorderPeak = 0
 	c.reorderMu.Unlock()
+
+	// Stop ackTimer AFTER setting relCleaned under reorderMu so no concurrent
+	// feedReliablePayload can arm a new timer after this point.
+	if t := c.ackTimer.Swap(nil); t != nil {
+		t.Stop()
+	}
 }
 
 func (c *Channel) tryDrainRing() {
@@ -962,8 +1075,11 @@ func (c *Channel) drainRing() {
 			}
 		}
 
-		if discardedBytes > 0 && c.session.flow.enabled {
-			c.session.flow.OnRead(discardedBytes)
+		if discardedBytes > 0 {
+			c.ringBytes.Add(-int64(discardedBytes))
+			if c.session.flow.enabled {
+				c.session.flow.OnRead(discardedBytes)
+			}
 		}
 		c.ring.Close()
 	})
@@ -1006,12 +1122,12 @@ func (c *Channel) resetPeer(force bool) {
 	} else {
 		c.lastRst.Store(now)
 	}
-	c.session.sendReset(c.id, atomic.LoadUint64(&c.writeOffset))
+	c.session.sendReset(c.id, c.session.auth.txRstTag(c.id))
 }
 
 func (c *Channel) armCloseTimer() {
 	d := c.session.config.ChannelCloseTimeout
-	if d <= 0 {
+	if d <= 0 || c.closeTimer.Load() != nil {
 		return
 	}
 	t := time.AfterFunc(d, func() {
@@ -1021,10 +1137,15 @@ func (c *Channel) armCloseTimer() {
 			c.localClose()
 		}
 	})
-	c.closeTimer.Store(t)
+	if !c.closeTimer.CompareAndSwap(nil, t) {
+		t.Stop()
+		return
+	}
 	select {
 	case <-c.done:
-		t.Stop()
+		if old := c.closeTimer.Swap(nil); old != nil {
+			old.Stop()
+		}
 	default:
 	}
 }

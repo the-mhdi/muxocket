@@ -121,6 +121,11 @@ func (d *Dialer) dial(conn net.Conn, priv ed25519.PrivateKey) (*Session, *respon
 		dc.setMaxOut(int(sessCfg.MaxFrameDataSize) + FrameHeaderLen)
 	}
 
+	auth, err := deriveSessionAuth(priv, resp.PublicKey, resp.SessionID, true)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	st := &dialer{
 		PrivateKey: priv,
 		sessionID:  resp.SessionID,
@@ -129,7 +134,7 @@ func (d *Dialer) dial(conn net.Conn, priv ed25519.PrivateKey) (*Session, *respon
 	}
 	copy(st.responderPublicKey[:], resp.PublicKey)
 
-	sess := NewSessionWithID(tconn, sessCfg, resp.SessionID)
+	sess := newSession(tconn, sessCfg, resp.SessionID, auth)
 	st.session = sess
 	sess.dialer.Store(st)
 	return sess, resp, nil
@@ -221,7 +226,6 @@ func initiatorExchange(conn net.Conn, timeout time.Duration, sid uint64, nonce u
 	if sid != 0 && resp.SessionID != sid {
 		return nil, ErrSessionIDMismatch
 	}
-	// Detach PublicKey from pooled handshakeBuffer before returning resp.
 	pubCopy := make([]byte, ed25519.PublicKeySize)
 	copy(pubCopy, resp.PublicKey)
 	resp.PublicKey = pubCopy
@@ -299,8 +303,9 @@ func (d *dialer) autoResume() {
 // DATAGRAM TRANSPORT ADAPTER (client side)
 // ============================================================================
 
-// datagramConn turns a connected packet conn (UDP, raw IP, unixgram) into the
-// byte stream Session expects. Every datagram is read whole and served piecewise.
+// datagramConn wraps a connected packet conn (UDP, raw IP, unixgram) so the
+// handshake can use io.ReadFull and the established Session uses zero-copy
+// ReadPacket() with strict datagram boundaries.
 type datagramConn struct {
 	net.Conn
 	readMu  sync.Mutex
@@ -342,23 +347,6 @@ func (c *datagramConn) setMaxOut(n int) {
 		n = maxUDPPayload
 	}
 	c.maxOut.Store(int32(n))
-
-	need := n + 64 // +64 for maximum raw IPv4 header
-	if need > maxUDPPayload {
-		need = maxUDPPayload
-	}
-	c.readMu.Lock()
-	if need > len(c.buf) {
-		newBuf := make([]byte, need)
-		if c.r < c.w {
-			copied := copy(newBuf, c.buf[c.r:c.w])
-			c.r, c.w = 0, copied
-		} else {
-			c.r, c.w = 0, 0
-		}
-		c.buf = newBuf
-	}
-	c.readMu.Unlock()
 }
 
 func (c *datagramConn) Write(b []byte) (int, error) {
@@ -371,13 +359,17 @@ func (c *datagramConn) Write(b []byte) (int, error) {
 
 func (c *datagramConn) maxDatagramSize() int { return int(c.maxOut.Load()) }
 
-// Read uses 0-alloc Conn.Read() and strips raw IPv4 headers in-place.
+// Read is used during the initiator handshake; strips raw IPv4 headers in-place.
 func (c *datagramConn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+
+	if c.buf == nil {
+		c.buf = make([]byte, defaultDatagramBufSize)
+	}
 
 	for c.r == c.w {
 		n, err := c.Conn.Read(c.buf)
@@ -401,6 +393,62 @@ func (c *datagramConn) Read(b []byte) (int, error) {
 	n := copy(b, c.buf[c.r:c.w])
 	c.r += n
 	return n, nil
+}
+
+// ReadPacket reads one complete datagram directly into a pooled allocator slab,
+// preserving datagram boundaries and eliminating double copies.
+func (c *datagramConn) ReadPacket() (*[]byte, error) {
+	c.readMu.Lock()
+	if c.r < c.w {
+		rem := c.w - c.r
+		p := defaultAllocator.Get(rem)
+		copy(*p, c.buf[c.r:c.w])
+		c.r, c.w = 0, 0
+		c.buf = nil
+		c.readMu.Unlock()
+		return p, nil
+	}
+	c.buf = nil // release handshake buffer once switched to ReadPacket
+	c.readMu.Unlock()
+
+	readCap := int(c.maxOut.Load())
+	if readCap < 1500 {
+		readCap = 1500
+	}
+	if c.isRawIP {
+		readCap += 64
+	}
+	if readCap > maxUDPPayload {
+		readCap = maxUDPPayload
+	}
+
+	pBuf := defaultAllocator.Get(readCap)
+	*pBuf = (*pBuf)[:readCap]
+
+	for {
+		n, err := c.Conn.Read(*pBuf)
+		if err != nil {
+			if isTransientDatagramErr(err) {
+				continue
+			}
+			_ = defaultAllocator.Put(pBuf)
+			return nil, err
+		}
+		if n == 0 {
+			continue
+		}
+
+		if c.isRawIP && n >= 20 && ((*pBuf)[0]>>4) == 4 {
+			ihl := int((*pBuf)[0]&0x0F) * 4
+			if ihl >= 20 && ihl <= n {
+				copy((*pBuf)[0:], (*pBuf)[ihl:n])
+				n -= ihl
+			}
+		}
+
+		*pBuf = (*pBuf)[:n]
+		return pBuf, nil
+	}
 }
 
 func isTransientDatagramErr(err error) bool {

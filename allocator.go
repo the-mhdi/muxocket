@@ -24,6 +24,7 @@ package muxocket
 
 import (
 	"errors"
+	"math/bits"
 	"sync"
 )
 
@@ -34,7 +35,7 @@ const (
 
 var (
 	defaultAllocator *Allocator
-	debruijnPos      = [...]byte{0, 9, 1, 10, 13, 21, 2, 29, 11, 14, 16, 18, 22, 25, 3, 30, 8, 12, 20, 28, 15, 17, 24, 7, 19, 27, 23, 6, 26, 5, 4, 31}
+	errInvalidBuf    = errors.New("allocator Put() incorrect buffer size")
 )
 
 func init() {
@@ -63,45 +64,27 @@ func NewAllocator() *Allocator {
 	return alloc
 }
 
-// Get a []byte from pool with most appropriate cap (up to 256 KB)
+// Get returns a []byte from the smallest power-of-2 pool >= size (up to 256 KB).
 func (alloc *Allocator) Get(size int) *[]byte {
 	if size <= 0 || size > MaxAllocSize {
 		return nil
 	}
-
-	bits := msb(size)
-	if size == 1<<bits {
-		p := alloc.buffers[bits].Get().(*[]byte)
-		*p = (*p)[:size]
-		return p
-	}
-	p := alloc.buffers[bits+1].Get().(*[]byte)
+	idx := bits.Len32(uint32(size - 1))
+	p := alloc.buffers[idx].Get().(*[]byte)
 	*p = (*p)[:size]
 	return p
 }
 
-// Put returns a []byte to pool for future use,
-// which the cap must be exactly 2^n
+// Put returns a []byte to pool for future use, where cap(*p) must be an exact 2^n.
 func (alloc *Allocator) Put(p *[]byte) error {
-	if p == nil || cap(*p) == 0 || cap(*p) > MaxAllocSize {
-		return errors.New("allocator Put() incorrect buffer size")
+	if p == nil {
+		return errInvalidBuf
 	}
-	bits := msb(cap(*p))
-	if cap(*p) != 1<<bits {
-		return errors.New("allocator Put() incorrect buffer size")
+	c := cap(*p)
+	if c == 0 || c > MaxAllocSize || (c&(c-1)) != 0 {
+		return errInvalidBuf
 	}
-	alloc.buffers[bits].Put(p)
+	idx := bits.Len32(uint32(c - 1))
+	alloc.buffers[idx].Put(p)
 	return nil
-}
-
-// msb returns the pos of most significant bit
-// http://supertech.csail.mit.edu/papers/debruijn.pdf
-func msb(size int) byte {
-	v := uint32(size)
-	v |= v >> 1
-	v |= v >> 2
-	v |= v >> 4
-	v |= v >> 8
-	v |= v >> 16
-	return debruijnPos[(v*0x07C4ACDD)>>27]
 }
