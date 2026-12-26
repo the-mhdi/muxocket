@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -182,12 +181,12 @@ func TestListener_Handshake_InvalidProtocolVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Corrupt ProtocolVersion (index 2 because of 2-byte length prefix)
-	packet[2] = 99
+	// Corrupt ProtocolVersion (byte 1 of 4-byte Long Header)
+	packet[1] = 99
 
-	if _, err := cClient.Write(packet); err != nil {
-		t.Fatal(err)
-	}
+	go func() {
+		_, _ = cClient.Write(packet)
+	}()
 
 	err = <-errChan
 	if !errors.Is(err, ErrProtocolVersionMismatch) {
@@ -208,9 +207,11 @@ func TestListener_Handshake_MalformedLengths(t *testing.T) {
 		defer cServer.Close()
 
 		go func() {
-			var lenBuf [2]byte
-			binary.BigEndian.PutUint16(lenBuf[:], 100) // Less than MinInitiatorHandshakeLen (141)
-			_, _ = cClient.Write(lenBuf[:])
+			var lh [longHeaderLen]byte
+			lh[0] = longPktHandshakeInit
+			lh[1] = PROTOCOL_VERSION
+			binary.BigEndian.PutUint16(lh[2:4], 100) // Less than MinInitiatorHandshakeLen
+			_, _ = cClient.Write(lh[:])
 		}()
 
 		_, _, err := ln.handshake(cServer)
@@ -225,9 +226,11 @@ func TestListener_Handshake_MalformedLengths(t *testing.T) {
 		defer cServer.Close()
 
 		go func() {
-			var lenBuf [2]byte
-			binary.BigEndian.PutUint16(lenBuf[:], 600) // Greater than MaxHandshakeLen (512)
-			_, _ = cClient.Write(lenBuf[:])
+			var lh [longHeaderLen]byte
+			lh[0] = longPktHandshakeInit
+			lh[1] = PROTOCOL_VERSION
+			binary.BigEndian.PutUint16(lh[2:4], 600) // Greater than MaxHandshakeLen (512)
+			_, _ = cClient.Write(lh[:])
 		}()
 
 		_, _, err := ln.handshake(cServer)
@@ -244,8 +247,8 @@ func TestListener_Handshake_MalformedLengths(t *testing.T) {
 		_, priv, _ := ed25519.GenerateKey(rand.Reader)
 		packet, _ := BuildInitiatorHandshake(0, 0, priv)
 
-		// Byte index 45 is publicKeyLen (2-byte prefix + 43)
-		packet[45] = 200 // Overflows the buffer
+		// Byte index 81 is publicKeyLen (4-byte Long Header + 77)
+		packet[81] = 200 // Overflows the buffer
 
 		go func() {
 			_, _ = cClient.Write(packet)
@@ -328,16 +331,17 @@ func TestDialer_ServerTamperedSignature(t *testing.T) {
 	defer cServer.Close()
 
 	go func() {
-		var lenBuf [2]byte
-		_, _ = io.ReadFull(cServer, lenBuf[:])
-		l := binary.BigEndian.Uint16(lenBuf[:])
+		var lh [longHeaderLen]byte
+		_, _ = io.ReadFull(cServer, lh[:])
+		l := binary.BigEndian.Uint16(lh[2:4])
 		buf := make([]byte, l)
 		_, _ = io.ReadFull(cServer, buf)
 
 		// Forge server responder handshake
 		ln := &Listener{sessionConfig: DefaultConfig()}
 		_, serverPriv, _ := ed25519.GenerateKey(rand.Reader)
-		res, _ := ln.buildResponderHandshake(0x123456789ABCDEF0, 0, serverPriv, buf)
+		ephPriv, _ := generateEphemeralX25519()
+		res, _ := ln.buildResponderHandshake(0x123456789ABCDEF0, 0, CipherAES128GCM, ephPriv.PublicKey().Bytes(), serverPriv, buf)
 
 		// Corrupt signature byte
 		res[len(res)-1] ^= 0xEE
@@ -403,53 +407,13 @@ func TestListener_SessionResumption_Success(t *testing.T) {
 	}
 	defer conn2.Close()
 
-	resumePacket, err := BuildInitiatorHandshake(resp.SessionID, 1, clientPriv)
-	if err != nil {
-		t.Fatal(err)
+	if err := sessClient.Resume(conn2); err != nil {
+		t.Fatalf("sessClient.Resume failed: %v", err)
 	}
-
-	done := make(chan error, 1)
-	go func() {
-		done <- func() error {
-			var lenBuf [2]byte
-			if _, err := io.ReadFull(conn2, lenBuf[:]); err != nil {
-				return fmt.Errorf("read server resumption response len: %w", err)
-			}
-			respLen := binary.BigEndian.Uint16(lenBuf[:])
-			respBuf := make([]byte, respLen)
-			if _, err := io.ReadFull(conn2, respBuf); err != nil {
-				return fmt.Errorf("read server resumption response: %w", err)
-			}
-
-			resumeResp, err := parseResponderHandshakeMessage(respBuf)
-			if err != nil {
-				return fmt.Errorf("parseResponderHandshakeMessage: %w", err)
-			}
-
-			if resumeResp.Nonce != 1 {
-				return fmt.Errorf("expected responder nonce 1, got %d", resumeResp.Nonce)
-			}
-
-			sessClient.alterConnection(conn2)
-
-			if _, err := chClient.Write([]byte("data after resumption")); err != nil {
-				return fmt.Errorf("write post-resumption: %w", err)
-			}
-			return nil
-		}()
-	}()
-
-	if _, err := conn2.Write(resumePacket); err != nil {
-		t.Fatal(err)
+	if _, err := chClient.Write([]byte("data after resumption")); err != nil {
+		t.Fatalf("write post-resumption: %v", err)
 	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timeout waiting for resumption")
-	}
+	_ = resp
 	sessClient.Close()
 }
 

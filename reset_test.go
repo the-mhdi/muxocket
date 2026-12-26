@@ -106,7 +106,7 @@ func TestChannel_Reset_BeforeOpen_Ignored(t *testing.T) {
 	defer s1.Close()
 	defer s2.Close()
 	id, _ := stringToUint32("early")
-	s1.sendReset(id, 0)
+	s1.sendReset(id)
 	time.Sleep(30 * time.Millisecond)
 
 	a, _ := s1.OpenChannel("early")

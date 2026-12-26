@@ -2,8 +2,8 @@ package muxocket
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"io"
 	"net"
@@ -14,55 +14,64 @@ import (
 	"go.uber.org/goleak"
 )
 
-func TestCryptoAuth_Ed25519ToX25519_Agreement(t *testing.T) {
-	for i := 0; i < 50; i++ {
-		cPub, cPriv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sPub, sPriv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sid := genSessID()
+func TestCryptoV3_EphemeralX25519_AEAD_And_HP_Agreement(t *testing.T) {
+	for _, suite := range []CipherSuite{CipherAES128GCM, CipherChaCha20Poly1305} {
+		t.Run(suite.String(), func(t *testing.T) {
+			cEph, err := generateEphemeralX25519()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sEph, err := generateEphemeralX25519()
+			if err != nil {
+				t.Fatal(err)
+			}
+			th := sha256.Sum256([]byte("test-transcript-v3"))
 
-		cAuth, err := deriveSessionAuth(cPriv, sPub, sid, true)
-		if err != nil {
-			t.Fatalf("client deriveSessionAuth failed: %v", err)
-		}
-		sAuth, err := deriveSessionAuth(sPriv, cPub, sid, false)
-		if err != nil {
-			t.Fatalf("server deriveSessionAuth failed: %v", err)
-		}
+			cliCrypto, err := newPacketCrypto(suite, cEph, sEph.PublicKey().Bytes(), th[:], true)
+			if err != nil {
+				t.Fatalf("client newPacketCrypto: %v", err)
+			}
+			srvCrypto, err := newPacketCrypto(suite, sEph, cEph.PublicKey().Bytes(), th[:], false)
+			if err != nil {
+				t.Fatalf("server newPacketCrypto: %v", err)
+			}
 
-		if cAuth.txGoAway != sAuth.rxGoAway || sAuth.txGoAway != cAuth.rxGoAway {
-			t.Fatal("goaway tokens do not match across peers")
-		}
-		if cAuth.txGoAway == cAuth.rxGoAway {
-			t.Fatal("directional goaway tokens must differ")
-		}
-		if !sAuth.verifyRstTag(42, cAuth.txRstTag(42)) {
-			t.Fatal("server failed to verify client RST tag")
-		}
-		if sAuth.verifyRstTag(42, cAuth.txRstTag(43)) {
-			t.Fatal("RST tag verified for wrong channel ID")
-		}
-		if !sAuth.verifyPingTag(7, cAuth.txPingTag(7)) {
-			t.Fatal("server failed to verify client PING tag")
-		}
-		if !cAuth.verifyPongTag(7, sAuth.txPongTag(7)) {
-			t.Fatal("client failed to verify server PONG tag")
-		}
-		if cAuth.verifyPongTag(7, cAuth.txPingTag(7)) {
-			t.Fatal("PING tag falsely accepted as PONG tag")
-		}
-	}
+			// Protect a short-header packet from client -> server
+			msg := []byte("secret-v3-payload-bytes")
+			buf := make([]byte, ShortHeaderBaseLen+2+len(msg)+AEADTagSize)
+			buf[0] = shortFlagBase | 1 // 2-byte PN
+			binary.BigEndian.PutUint64(buf[1:9], 0x1122334455667788)
+			putPacketNumber(buf[9:], 7, 2)
+			copy(buf[11:], msg)
 
-	// Reject identity point (y = 1)
-	var badPub [32]byte
-	badPub[0] = 1
-	if _, err := ed25519PublicToX25519(badPub[:]); err == nil {
-		t.Fatal("expected identity point to be rejected")
+			wire := cliCrypto.sealAndProtect(buf, ShortHeaderBaseLen, 2, len(msg), 7)
+			if bytes.Contains(wire, msg) {
+				t.Fatal("plaintext leaked into encrypted packet")
+			}
+
+			// Tampering with SessionID (AAD) must fail decryption
+			tampered := append([]byte(nil), wire...)
+			tampered[8] ^= 0x01
+			if _, _, err := srvCrypto.unprotectAndOpen(tampered, ShortHeaderBaseLen); err == nil {
+				t.Fatal("tampered SessionID in AAD passed authentication")
+			}
+
+			// Valid decrypt succeeds
+			valid := append([]byte(nil), wire...)
+			plain, pn, err := srvCrypto.unprotectAndOpen(valid, ShortHeaderBaseLen)
+			if err != nil {
+				t.Fatalf("valid unprotectAndOpen failed: %v", err)
+			}
+			if pn != 7 || !bytes.Equal(plain, msg) {
+				t.Fatalf("got pn=%d plain=%q, want 7 %q", pn, plain, msg)
+			}
+
+			// Replay of the exact same wire packet must be rejected
+			replay := append([]byte(nil), wire...)
+			if _, _, err := srvCrypto.unprotectAndOpen(replay, ShortHeaderBaseLen); err == nil {
+				t.Fatal("replayed packet was accepted")
+			}
+		})
 	}
 }
 
@@ -87,36 +96,36 @@ func TestPacketListener_SpoofedControlFrames_Ignored(t *testing.T) {
 	defer attacker.Close()
 
 	sid := cli.ID()
-	makeFrame := func(dataLen uint32, flag uint8, chID uint32, offset uint64) []byte {
-		f := make([]byte, FrameHeaderLen)
-		binary.BigEndian.PutUint32(f[0:4], dataLen)
-		binary.BigEndian.PutUint64(f[4:12], sid)
-		f[12] = flag
-		binary.BigEndian.PutUint32(f[13:17], chID)
-		binary.BigEndian.PutUint64(f[17:25], offset)
-		return f
+	makeSpoofPkt := func(payload []byte) []byte {
+		pkt := make([]byte, ShortHeaderBaseLen+1+len(payload)+AEADTagSize)
+		pkt[0] = shortFlagBase
+		binary.BigEndian.PutUint64(pkt[1:9], sid)
+		pkt[9] = 42
+		copy(pkt[10:], payload)
+		return pkt
 	}
 
-	// 1. Spoofed GOAWAY (must NOT close server session)
-	_, _ = attacker.Write(makeFrame(0, FLG_GOAWAY, 0, 0))
-	_, _ = attacker.Write(makeFrame(0, FLG_GOAWAY, 0, 0xDEADBEEFCAFEBABE))
+	// 1. Spoofed GOAWAY (must fail AEAD and NOT close server session)
+	_, _ = attacker.Write(makeSpoofPkt([]byte{frameTypeGoAway, 0, 0, 0}))
 
-	// 2. Spoofed unknown flag (must NOT disconnect datagram session)
-	_, _ = attacker.Write(makeFrame(0, 99, 0, 0))
+	// 2. Spoofed unknown frame type (must fail AEAD and NOT disconnect datagram session)
+	_, _ = attacker.Write(makeSpoofPkt([]byte{0x7F, 1, 2, 3}))
 
-	// 3. Spoofed RST on active channel (must NOT reset channel)
-	_, _ = attacker.Write(makeFrame(0, FLG_RST, chSrv.id, 0))
-	_, _ = attacker.Write(makeFrame(0, FLG_RST, chSrv.id, 12345))
+	// 3. Spoofed RST on active channel (must fail AEAD and NOT reset channel)
+	rstPayload := appendVarint([]byte{frameTypeResetStream}, uint64(chSrv.id))
+	_, _ = attacker.Write(makeSpoofPkt(rstPayload))
 
-	// 4. Spoofed FLG_UPD overflow (must NOT wrap sendCredits negative)
-	_, _ = attacker.Write(makeFrame(0x7FFFFFFF, FLG_UPD, 0, 0))
-	_, _ = attacker.Write(makeFrame(0x7FFFFFFF, FLG_UPD, 0, 0))
-	_, _ = attacker.Write(makeFrame(0x7FFFFFFF, FLG_UPD, chSrv.id, 0))
-	_, _ = attacker.Write(makeFrame(0x7FFFFFFF, FLG_UPD, chSrv.id, 0))
+	// 4. Spoofed MAX_DATA / MAX_STREAM_DATA UPD overflow (must fail AEAD and NOT touch credits)
+	updSess := appendVarint(appendVarint([]byte{frameTypeMaxData}, 0x7FFFFFFF), 0x7FFFFFFF)
+	_, _ = attacker.Write(makeSpoofPkt(updSess))
+	updCh := appendVarint(appendVarint(appendVarint([]byte{frameTypeMaxStreamData}, uint64(chSrv.id)), 0x7FFFFFFF), 0x7FFFFFFF)
+	_, _ = attacker.Write(makeSpoofPkt(updCh))
 
-	// 5. Malformed huge/negative-on-32bit dataLength (must NOT loop or panic)
-	_, _ = attacker.Write(makeFrame(0xFFFFFFE7, FLG_DATA, chSrv.id, 0))
-	_, _ = attacker.Write(makeFrame(0xFFFFFFE6, FLG_DATA, chSrv.id, 0))
+	// 5. Spoofed DATA and FIN injection (must fail AEAD and NOT corrupt or close channel!)
+	dataPayload := appendStreamFrame(nil, chSrv.id, 0, []byte("INJECTED-GARBAGE"), false, false)
+	_, _ = attacker.Write(makeSpoofPkt(dataPayload))
+	finPayload := appendStreamFrame(nil, chSrv.id, 0, nil, true, true)
+	_, _ = attacker.Write(makeSpoofPkt(finPayload))
 
 	time.Sleep(40 * time.Millisecond)
 

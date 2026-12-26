@@ -1,145 +1,171 @@
 # muxocket
 
 Go package that multiplexes many bidirectional byte streams ("channels") over
-one connection: TCP, Unix sockets, UDP, Raw IP or any `net.Conn`. It has
-per-channel and per-session flow control, optional reliability (ARQ) for lossy
-transports, keepalive, graceful close and session resumption across reconnects
-or IP changes.
+one connection: TCP, Unix sockets, UDP, Raw IP, Ethernet, or any `net.Conn` /
+`net.PacketConn`. Protocol v3 provides QUIC-class transport and security
+semantics while staying completely transport-agnostic:
 
-## Protocol (v2)
+- **Short-header packet framing with QUIC varint frames** (multiple frames
+  coalesced behind one 10–15 byte header)
+- **Mandatory AEAD encryption + Header Protection** on every handshaked packet
+  (negotiable `AES-128-GCM` or `ChaCha20-Poly1305`, ephemeral X25519 PFS,
+  RFC 9001 Key Phase updates, and 1024-packet anti-replay window)
+- **Full frame authentication:** `DATA`, `FIN`, `ACK`, `UPD`, `RST`, `PING`,
+  `PONG`, `GOAWAY`, `NEW_SESSION_ID`, and `RETIRE_SESSION_ID` are all
+  encrypted and authenticated by the packet AEAD
+- **RFC 9002 reliability & congestion control:** dynamic `SRTT`/`RTTVAR`
+  estimation, SACK ranges, 3-packet & time-threshold fast retransmit, PTO
+  probes, selectable **CUBIC** (default) or **BBR**, and token-bucket packet
+  pacing
+- **Stateless DoS & session-table protection:** transport-agnostic adaptive
+  HMAC Retry cookies (`RetryAuto` / `RetryAlways` / `RetryNever`) with
+  0.25× anti-amplification and a hard `MaxSessions` cap
+- **Rotating Session IDs:** server-issued uncorrelated 64-bit Session ID pools
+  with automatic unlinkable rotation across resumptions/migrations, manual
+  `RotateSessionID()`, and optional packet-count auto-rotation
 
-### Framing
-Every frame has a fixed 25-byte big-endian header, followed by `length`
-payload bytes for DATA frames only:
+## Protocol (v3)
+
+### Packet Framing
+
+#### Short Header (1-RTT Data & Control Packets)
+Multiple QUIC-style varint-encoded frames are packed behind **one** short header
+and encrypted/authenticated in-place as a single AEAD packet:
 
 ```
- 0        4           12   13       17                25
- +--------+-----------+----+--------+-----------------+----------------+
- | length | sessionID |flag|  chID  |     offset      | payload ...    |
- |  u32   |    u64    | u8 |  u32   |      u64        | (DATA only)    |
- +--------+-----------+----+--------+-----------------+----------------+
+ 0         1           9             [opt]           +1..4        +N              +16
+ +---------+-----------+--------------+---------------+------------+---------------+
+ | flags   | sessionID | pktLength*   | packetNumber  | varint     | AEAD tag      |
+ |  u8     |    u64    | (varint)     | 1..4B (HP)    | frames...  | (16 bytes)    |
+ +---------+-----------+--------------+---------------+------------+---------------+
+  ^ bits 0..4 Header-Protected          * present iff HasLength=1 (stream transports)
 ```
 
-| flag | name   | meaning |
-|------|--------|---------|
-| 1 | DATA   | `length` payload bytes; `offset` = stream position of the first byte |
-| 2 | NOOP   | ignored |
-| 3 | FIN    | sender finished writing; `offset` = final stream length |
-| 4 | PING   | keepalive probe |
-| 5 | PONG   | keepalive reply |
-| 6 | UPD    | window update: grant `length` bytes of credit (`chID` 0 = session window) |
-| 7 | ACK    | reliability only: cumulative ACK, everything below `offset` received |
-| 8 | GOAWAY | last frame of a graceful close; peer closes the session (not channel) immediately instead of waiting to resume |
-| 9 | RST    | sender has closed the channel and discards further data; receiver stops writing (`ErrChannelReset`) and sends its FIN |
+- **Byte 0 (`flags`):** bit 7 = `0` (Short Header), bit 6 = `1` (Fixed bit),
+  bit 5 = `HasLength` (`0` on single-packet datagrams, `1` on byte streams).
+  Bits 0..4 (`KeyPhase` + `PNLen-1`) and the truncated `1..4`-byte packet number
+  are masked using RFC 9001 Header Protection (AES-128-ECB or ChaCha20).
+- **`sessionID` (8 bytes):** unencrypted so `ListenPacket` routes datagrams
+  strictly by `SessionID` (never by IP/port), yet bound into the AEAD AAD so
+  any modification fails authentication.
+- **Varint-encoded frames** inside the decrypted payload:
 
-- Payloads are at most `MaxFrameDataSize` (default 32 KiB). Larger writes are
-  split into several frames.
-- On stream transports, frames are written back-to-back. On datagram
-  transports, one or more whole frames go in each datagram, which must fit
-  the MTU (`ListenPacket` routes incoming frames to virtual sub-connections
-  strictly by `sessionID`, not by source IP).
-- The writer batches queued frames into a single `writev` call.
+| type | name | meaning |
+|------|------|---------|
+| `0x00` | `PADDING` | 1-byte padding (ensures 16-byte HP sample on tiny packets) |
+| `0x01` | `PING` | `[varint seq]` keepalive / PTO probe |
+| `0x02` | `PONG` | `[varint seq]` keepalive reply |
+| `0x03` | `ACK` | RFC 9000 SACK (`largestAcked`, `ackDelayUs`, range count, first range, `(gap, len)` pairs) |
+| `0x08..0x0F` | `STREAM` | bits: `0x01=FIN`, `0x02=OFF`, `0x04=LEN`; `[varint chID] [opt offset] [opt len] [data]` |
+| `0x10` | `RESET_STREAM` | `[varint chID]` channel reset (`ErrChannelReset`) |
+| `0x11` | `MAX_DATA` | `[varint delta] [varint cumRead]` session cumulative flow-control update |
+| `0x12` | `MAX_STREAM_DATA` | `[varint chID] [varint delta] [varint cumRead]` channel cumulative flow-control update |
+| `0x13` | `GOAWAY` | graceful session close (peer closes immediately instead of suspending) |
+| `0x14` | `NEW_SESSION_ID` | `[varint seq] [varint retirePriorTo] [u64 sid]` spare uncorrelated Session ID |
+| `0x15` | `RETIRE_SESSION_ID` | `[varint seq]` retire old Session ID after rotation |
 
-### Handshake
+#### Long Header (Handshake & Stateless Retry)
+All handshake and Retry packets start with a 4-byte Long Header (`flags`,
+`version=3`, `uint16 payloadLen`):
+- `0xC0` `PKT_HANDSHAKE_INIT` (Initiator → Responder, 179B / 211B with Retry cookie):
+  `SessionID`, `Nonce`, supported `CipherMask` + `PreferredCipher`, 32B `Random`,
+  32B ephemeral **X25519** public key, optional 32B `RetryToken`, Ed25519 public
+  key, and Ed25519 signature.
+- `0xE0` `PKT_RETRY` (Responder → Initiator, 45B — 0.25× anti-amplification):
+  echoes `Random[:8]` and a stateless 32-byte HMAC-SHA256 cookie bound to the
+  peer's transport `net.Addr` digest and timestamp.
+- `0xD0` `PKT_HANDSHAKE_RESP` (Responder → Initiator, 163B — <1× anti-amplification):
+  assigned `SessionID`, `Nonce`, negotiated `CipherSuite`, listener-chosen
+  window/frame/reliability/resumption parameters, 32B ephemeral **X25519** public
+  key, responder Ed25519 public key, and transcript-bound Ed25519 signature.
 
-The dialer speaks first. Each message is prefixed by a 2-byte length and
-signed with Ed25519.
+Traffic keys (`aeadKey`, `iv`, `hpKey`) are derived via **HKDF-SHA256** from the
+ephemeral X25519 shared secret and the SHA-256 handshake transcript hash.
 
-1. **Initiator → responder:** protocol version (`2`), 8-byte `uint64` session
-   ID (`0` for a new session), nonce (`0` for a new session), 32 random bytes,
-   the initiator's public key and a signature.
-2. **Responder → initiator:** version (`2`), the assigned non-zero `uint64`
-   session ID, nonce, and the session parameters: stream window, session
-   window, update ratio, max frame size, reliability on/off and resumption
-   on/off. Then the responder's public key, and a signature over these fields
-   plus a SHA-256 transcript hash of the initiator's request. That binding
-   means a recorded response can't be replayed against a different handshake.
+> **Identity verification:** ephemeral keys provide confidentiality, integrity,
+> and forward secrecy by default. To prevent active on-path MITM on the initial
+> handshake, set `Config.VerifyPeerKey` on `Dialer` and/or `Listener` to pin or
+> validate peer Ed25519 public keys (or supply a static `Dialer.PrivateKey`).
 
-The **listener decides** window sizes, frame size and reliability; the
-dialer adopts them. Resumption is used only if both sides allow it.
+### Resumption & Rotating Session IDs
 
-**Resumption:** if the transport drops, the session stays suspended for
-`ConnectionResumeTimeout`. The dialer reconnects and sends a new handshake
-with the existing `uint64` session ID and a nonce higher than the last one,
-signed with the same key. The listener checks the key and nonce, the dialer
-checks the responder's key is unchanged, and the session carries on over
-the new connection (and new peer address on `ListenPacket`). Channels and
-stream offsets survive. Without reliability, frames in flight during the drop
-can be lost.
+- After handshake establishment, the listener issues a pool of spare uncorrelated
+  64-bit Session IDs (`SessionIDPoolSize`, default `4`) via `NEW_SESSION_ID`.
+- On transport drop, the session stays suspended for `ConnectionResumeTimeout`.
+  When resuming (`Session.Resume` or `Dialer.Redial`), the client automatically
+  switches to a fresh spare Session ID, performs a signed resumption handshake
+  with fresh ephemeral X25519 PFS rekeying, and retires the old Session ID via
+  `RETIRE_SESSION_ID` — preventing passive linkability across IP/network changes.
+- Callers can also rotate on demand via `(*Session).RotateSessionID()` or
+  automatically every `Config.SessionIDRotatePackets` transmitted packets.
 
-> **Security note:** the handshake detects tampering and prevents replays
-> and session hijacking, but keys are generated per session and **traffic is
-> not encrypted**. Unless you pin keys yourself, this doesn't authenticate
-> who the peer is. Run it over TLS, WireGuard or similar when you need
-> confidentiality or peer identity.
+### Channels, Flow Control, Reliability & Congestion Control
 
-### Channels
-
-- A channel is identified by a **label** of 1–6 characters `[A-Za-z0-9]`,
-  case-insensitive. It's encoded into the 32-bit `chID` (ID 0 is reserved
-  for session-level frames).
-- **Labels are not case-sensitive.** Upper- and lowercase letters encode to
-  the same value, so `"Web"`, `"WEB"` and `"web"` are one channel:
-  - a peer that opens `"Web"` is connected to a peer that opens `"web"`;
-  - on one session, once `"web"` is open, `OpenChannel("WEB")` fails with
-    "channel with this label and ID already exists";
-  - `Channel.Label()` is decoded from the ID, so it always returns lowercase
-    (`"web"`), whatever spelling was passed to `OpenChannel`.
-
-  This is a size limit, not an oversight. With 36 symbols, every label of
-  up to 6 characters fits in 32 bits (about 2.24 billion IDs). With 62
-  case-sensitive symbols, 6-character labels would need about 57.7 billion.
-- There is **no open frame and no pending-channel buffer.** Both peers call
-  `OpenChannel` with the same label. Frames arriving for a channel that is not
-  currently open locally are immediately dropped (and their session flow-control
-  credit is returned). With `Reliability` enabled, early frames are recovered
-  automatically by ARQ retransmission once the peer opens the channel; without
-  `Reliability`, repeated frames for unknown channels (`MaxUnknownChannelErrors`)
-  close the session.
-- **Flow control:** credit-based, per channel (`InitialStreamWindow`,
-  1 MiB) and per session (`InitialSessionWindow`, 4 MiB). Receivers return
-  credit with UPD frames as the application reads, so a slow reader slows
-  its sender instead of buffering without limit.
-- **Half-close:** `CloseWrite` sends FIN, after which the peer's `Read`
-  returns `io.EOF`. `Close` closes both directions. The channel is freed once
-  both sides are done and, with reliability, everything is acknowledged.
-- **Reliability** (`Config.Reliability`, chosen by the listener): offsets,
-  cumulative ACKs, retransmission with exponential backoff, and in-order
-  reassembly. Use it on UDP/Raw IP or other lossy transports. TCP doesn't need
-  it, except to keep unacknowledged data across a resumption.
+- **Channels:** identified by a case-insensitive 1–6 char `[A-Za-z0-9]` label
+  encoded into `uint32` `chID` (no open frame or pending-channel buffer; both
+  peers call `OpenChannel` with the same label).
+- **Flow control:** cumulative self-healing credit-based windows per channel
+  (`InitialStreamWindow`, 1 MiB) and per session (`InitialSessionWindow`, 4 MiB)
+  with zero-window probes in reliable mode.
+- **Reliability & CC (`Config.Reliability = true`, decided by listener):**
+  packet-level RFC 9002 recovery with dynamic `SRTT`/`RTTVAR` estimation, SACK
+  ranges, 3-packet and `9/8×RTT` fast retransmit, exponential-backoff PTO probes,
+  and selectable **CUBIC** (default, RFC 9438) or **BBR** (`CongestionBBR`) with
+  token-bucket packet pacing.
 
 ## API
 
 | | |
 |---|---|
 | `Listen(ln net.Listener, cfg *Config) (*Listener, error)` | stream listener (TCP, Unix) |
-| `ListenPacket(pc net.PacketConn, mtu int, cfg ...*Config) (*Listener, error)` | datagram listener (UDP, Raw IP) |
+| `ListenPacket(pc net.PacketConn, mtu int, cfg ...*Config) (*Listener, error)` | datagram listener (UDP, Raw IP, Ethernet) |
 | `(*Listener).Accept() (*Session, error)` / `Close()` / `Addr()` | |
-| `Dial(conn)`, `DialConfig(conn, cfg)`, `(&Dialer{...}).Dial(conn)` | client handshake over an existing `net.Conn` |
+| `Dial(conn)`, `DialConfig(conn, cfg)`, `(&Dialer{...}).Dial(conn)` | encrypted client handshake over `net.Conn` |
 | `Dialer{Config, PrivateKey, HandshakeTimeout, Redial}` | `Redial` enables automatic resumption |
-| `(*Session).Resume(conn net.Conn) error` | manual resumption on a new connection |
+| `(*Session).Resume(conn net.Conn) error` | manual resumption with PFS rekey + SID rotation |
+| `(*Session).RotateSessionID() error` | rotate to a fresh uncorrelated Session ID |
+| `(*Session).CipherSuite()`, `RTT()`, `CongestionWindow()` | inspect negotiated cipher, SRTT, and CWND |
 | `(*Session).OpenChannel(label string) (*Channel, error)` | |
 | `(*Session).Close()` / `Done()` / `IsClosed()` / `ID() uint64` / `RemoteAddr()` | |
-| `*Channel`: `Read`, `Write`, `CloseWrite`, `Close`, `Done`, `Label` | `io.ReadWriteCloser` |
-| `*Channel`: `ReadFrom`, `WriteTo` | used by `io.Copy` to avoid extra copies |
-| `NewSession(conn io.ReadWriteCloser, cfg *Config) *Session` | raw session (`SessionID = 0`) with no handshake (tests, custom transports) |
-| `NewSessionWithID(conn io.ReadWriteCloser, cfg *Config, id uint64) *Session` | raw session with an explicit `uint64` session ID |
+| `*Channel`: `Read`, `Write`, `CloseWrite`, `Close`, `Done`, `Label`, `ReadFrom`, `WriteTo` | `io.ReadWriteCloser` with zero-extra-copy `io.Copy` |
+| `NewSession(conn, cfg)` / `NewSessionWithID(conn, cfg, id)` | raw unencrypted session (tests, custom pre-encrypted transports) |
 | `DefaultConfig() *Config` | |
 
 `Channel` is safe for one reader and one writer at a time.
 
 ## Examples
-### Server
+
+### UDP with Reliability, BBR, ChaCha20-Poly1305 & Adaptive Retry
 
 ```go
-tcpLn, err := net.Listen("tcp", ":9000")
-if err != nil {
-	log.Fatal(err)
+// server
+pc, _ := net.ListenPacket("udp", ":9000")
+cfg := muxocket.DefaultConfig()
+cfg.Reliability = true
+cfg.CongestionControl = muxocket.CongestionBBR
+cfg.CipherSuite = muxocket.CipherChaCha20Poly1305
+cfg.StatelessRetry = muxocket.RetryAuto
+cfg.MaxSessions = 4096
+ln, _ := muxocket.ListenPacket(pc, 1400, cfg)
+
+// client
+cliCfg := muxocket.DefaultConfig()
+cliCfg.CongestionControl = muxocket.CongestionBBR
+cliCfg.CipherSuite = muxocket.CipherChaCha20Poly1305
+d := &muxocket.Dialer{
+	Config: cliCfg,
+	Redial: func() (net.Conn, error) { return net.Dial("udp", "server:9000") },
 }
-ln, err := muxocket.Listen(tcpLn, muxocket.DefaultConfig())
-if err != nil {
-	log.Fatal(err)
-}
+conn, _ := net.Dial("udp", "server:9000")
+sess, _ := d.Dial(conn)
+```
+
+### Server / Client (TCP)
+
+```go
+// Server
+tcpLn, _ := net.Listen("tcp", ":9000")
+ln, _ := muxocket.Listen(tcpLn, muxocket.DefaultConfig())
 defer ln.Close()
 
 for {
@@ -149,73 +175,22 @@ for {
 	}
 	go func(s *muxocket.Session) {
 		defer s.Close()
-		ch, err := s.OpenChannel("echo") // the client opens "echo" too
-		if err != nil {
-			return
-		}
-		io.Copy(ch, ch) // echo until the client half-closes
+		ch, _ := s.OpenChannel("echo")
+		io.Copy(ch, ch)
 		ch.CloseWrite()
 		<-ch.Done()
 	}(sess)
 }
-```
 
-### Client
-
-```go
-conn, err := net.Dial("tcp", "server:9000")
-if err != nil {
-	log.Fatal(err)
-}
-sess, err := muxocket.Dial(conn)
-if err != nil {
-	log.Fatal(err)
-}
+// Client
+conn, _ := net.Dial("tcp", "server:9000")
+sess, _ := muxocket.Dial(conn)
 defer sess.Close()
-
-ch, err := sess.OpenChannel("echo")
-if err != nil {
-	log.Fatal(err)
-}
+ch, _ := sess.OpenChannel("echo")
 ch.Write([]byte("hello"))
-ch.CloseWrite()                // FIN: the server's io.Copy ends
-reply, _ := io.ReadAll(ch)     // "hello", then EOF
+ch.CloseWrite()
+reply, _ := io.ReadAll(ch)
 fmt.Println(string(reply))
-```
-
-### Tunnel / proxy pattern
-
-`io.Copy` uses `ReadFrom` and `WriteTo` automatically, so data moves between
-a TCP connection and a channel without an extra copy through `io.Copy`'s
-buffer:
-
-```go
-func pipe(ch *muxocket.Channel, c net.Conn) {
-	go func() {
-		io.Copy(ch, c)   // local -> tunnel
-		ch.CloseWrite()
-	}()
-	io.Copy(c, ch)       // tunnel -> local
-	c.Close()
-	ch.Close()
-}
-```
-
-### UDP with reliability and automatic resumption
-
-```go
-// server
-pc, _ := net.ListenPacket("udp", ":9000")
-cfg := muxocket.DefaultConfig()
-cfg.Reliability = true // the listener decides; clients adopt it
-ln, _ := muxocket.ListenPacket(pc, 1400, cfg)
-
-// client
-d := &muxocket.Dialer{
-	Redial: func() (net.Conn, error) { return net.Dial("udp", "server:9000") },
-}
-conn, _ := net.Dial("udp", "server:9000")
-sess, _ := d.Dial(conn) // on a transport failure the session redials and resumes
 ```
 
 ## Configuration
@@ -224,14 +199,21 @@ sess, _ := d.Dial(conn) // on a transport failure the session redials and resume
 
 | field | default | notes |
 |---|---|---|
-| `MaxFrameDataSize` | 32 KiB | max payload per frame (listener decides) |
+| `CipherSuite` | `CipherAuto` | `CipherAuto`, `CipherAES128GCM`, `CipherChaCha20Poly1305` |
+| `VerifyPeerKey` | `nil` | optional `func(ed25519.PublicKey) error` peer identity hook |
+| `CongestionControl` | `CongestionDefault` | `CongestionCUBIC` when `Reliability=true`, `CongestionBBR`, or `CongestionNone` |
+| `StatelessRetry` | `RetryAuto` | `RetryAuto` (1-RTT normal, stateless HMAC cookie under load), `RetryAlways`, `RetryNever` |
+| `RetryTriggerThreshold` | `128` | active sessions / bursts/sec threshold for `RetryAuto` |
+| `MaxSessions` | `4096` | hard session-table cap on `Listen` and `ListenPacket` |
+| `SessionIDPoolSize` | `4` | spare uncorrelated 64-bit Session IDs issued per session (up to 8) |
+| `SessionIDRotatePackets` | `0` | auto-rotate Session ID every N TX packets (`0` = on-resume & manual only) |
+| `MaxFrameDataSize` | 32 KiB | max payload per frame (listener decides; capped to `MTU-48` on datagrams) |
 | `InitialStreamWindow` / `InitialSessionWindow` | 1 MiB / 4 MiB | flow-control credit (listener decides) |
-| `MaxWriteBufferSize` | 32 | write queue depth, in frames |
+| `MaxWriteBufferSize` | `32` | write queue depth, in frames |
 | `KeepAlive`, `KeepAliveInterval`, `KeepAliveTimeout` | on, 5 s, 30 s | PING/PONG; dead transports are detected |
-| `MaxUnknownChannelErrors` | 128 | non-reliable mode: session closes after this many frames for unknown channels |
-| `Reliability` | off | ARQ (listener decides) |
-| `RetransmitTimeout`, `MaxRetransmit`, `AckInterval` | 150 ms, 16, 10 ms | ARQ tuning; backoff is exponential (capped at 64× RTO) |
-| `StreamingAckRatio`, `ImmediateACKForLargePackets` | 2, off | ACK every Nth in-order packet during bursts |
-| `AllowConnectionResumption`, `ConnectionResumeTimeout` | off (`Listen`/`ListenPacket` enable), 5 s | how long a dropped session waits to be resumed |
-| `ChannelCloseTimeout` | 4 s | max time a `Close`d channel waits for the peer's FIN/ACKs before it's torn down; negative disables |
+| `Reliability` | off | RFC 9002 recovery + CC (listener decides) |
+| `RetransmitTimeout`, `MaxRetransmit`, `AckInterval` | 150 ms, 16, 10 ms | initial RTT before first sample, max retries, delayed ACK cap (≤25 ms) |
+| `StreamingAckRatio` | `2` | ACK every Nth ack-eliciting packet (immediate on out-of-order/gaps) |
+| `AllowConnectionResumption`, `ConnectionResumeTimeout` | off (`Listen*` enable), 5 s | suspended session wait window |
+| `ChannelCloseTimeout` | 4 s | max wait for peer FIN/ACKs after `Close` |
 | `LingerOnCloseSession`, `LingerCloseTimeout` | off, 3 s | graceful half-close drain on stream transports |

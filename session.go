@@ -1,6 +1,7 @@
 package muxocket
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -11,82 +12,104 @@ import (
 	"time"
 )
 
-const PROTOCOL_VERSION uint8 = 2
+const PROTOCOL_VERSION uint8 = 3
 
-const FrameHeaderLen = 25
+// FrameHeaderLen is the worst-case single-frame datagram packet overhead in v3
+// (short header + 4B PN + 16B AEAD tag + varint STREAM frame header).
+const FrameHeaderLen = MaxDatagramFrameOverhead
 
 var (
 	ErrSessionClosed    = errors.New("session has been closed")
 	ErrSessionSuspended = errors.New("session is suspended awaiting reconnect")
+	ErrNoSpareSessionID = errors.New("no spare session ID available for rotation")
+	ErrMalformedPacket  = errors.New("malformed packet")
 )
 
 const (
-	FLG_DATA uint8 = 1
-	FLG_NOOP uint8 = 2
-	FLG_FIN  uint8 = 3
-	FLG_PING uint8 = 4
-	FLG_PONG uint8 = 5
-	FLG_UPD  uint8 = 6 // WINDOW_UPDATE
-	FLG_ACK  uint8 = 7 // ARQ ACKNOWLEDGEMENT
-	// FLG_GOAWAY is the last frame of a graceful Close: the peer closes the
-	// session immediately instead of suspending it for resumption.
-	FLG_GOAWAY uint8 = 8 // session level RST
-	// FLG_RST tells the peer that the sender has fully closed the channel and
-	// discards anything else it receives on it. The peer stops writing and
-	// sends its FIN, so both sides can finalize.
-	FLG_RST uint8 = 9 // channel level RST
+	FLG_DATA       uint8 = 1
+	FLG_NOOP       uint8 = 2
+	FLG_FIN        uint8 = 3
+	FLG_PING       uint8 = 4
+	FLG_PONG       uint8 = 5
+	FLG_UPD        uint8 = 6 // WINDOW_UPDATE (MAX_DATA / MAX_STREAM_DATA)
+	FLG_ACK        uint8 = 7 // RFC 9000 SACK ACK
+	FLG_GOAWAY     uint8 = 8 // Graceful session close
+	FLG_RST        uint8 = 9 // Channel reset (RESET_STREAM)
+	FLG_NEW_SID    uint8 = 10
+	FLG_RETIRE_SID uint8 = 11
 )
 
 const (
-	DEFAULT_MAX_FRAME_DATA_LEN   uint32 = 32 << 10
+	DEFAULT_MAX_FRAME_DATA_LEN   uint32 = 16 << 10
 	DEFAULT_MAX_FRAME_LEN        uint32 = DEFAULT_MAX_FRAME_DATA_LEN + FrameHeaderLen
 	DEFAULT_MAX_CHANNEL_DATA_LEN uint32 = DEFAULT_MAX_FRAME_DATA_LEN
-	DEFAULT_MIN_FRAME_LEN        uint32 = FrameHeaderLen
+	DEFAULT_MIN_FRAME_LEN        uint32 = ShortHeaderBaseLen + 1
 )
 
 const (
 	DefaultSystemPacketReadBuffer  int = 4 * 1024 * 1024
 	DefaultSystemPacketWriteBuffer int = 4 * 1024 * 1024
+	DefaultSessionIDPoolSize       int = 4
+	maxActiveSessionIDs            int = 8
 )
 
 const MaxBatchFramesInWriter int = 24
 
+type sessionIDEntry struct {
+	seq uint64
+	id  uint64
+}
+
+type sidManager struct {
+	mu            sync.RWMutex
+	active        [maxActiveSessionIDs]sessionIDEntry
+	activeCount   int
+	txSeq         uint64
+	prevTxSID     uint64 // brief grace SID on client while server transitions
+	nextSeq       uint64 // server-side sequence counter
+	retirePriorTo uint64
+	poolSize      int
+	isServer      bool
+
+	onAllocate func() uint64
+	onRetire   func(sid uint64)
+}
+
 type Session struct {
-	id     uint64
+	txSessionID atomic.Uint64
+	sidMgr      sidManager
+
 	config *Config
-	auth   sessionAuth
-	connMu sync.RWMutex
-	conn   io.ReadWriteCloser
-	// connEpoch is bumped every time the transport is swapped or dropped.
-	// Grace-period timers capture it so a stale timer can't kill a session
-	// that has been resumed (and possibly dropped again) in the meantime.
+	crypto *packetCrypto
+
+	connMu    sync.RWMutex
+	conn      io.ReadWriteCloser
 	connEpoch atomic.Uint64
-	// readerMu guarantees a single readLoop at a time. Channel rings are SPSC,
-	// so two overlapping readLoops (old + resumed conn) would corrupt them.
-	readerMu sync.Mutex
+	readerMu  sync.Mutex
 
 	channelsMu sync.RWMutex
 	channels   map[uint32]*Channel
 
-	writer *writeScheduler
-	flow   SessionFlow
+	writer       *writeScheduler
+	flow         SessionFlow
+	recovery     atomic.Pointer[lossRecovery]
+	recoveryOnce sync.Once
+	ackTracker   ackTracker
+
+	// Unencrypted PN reconstruction state (used only for raw NewSession without handshake).
+	unencLargestRxPN uint64
+	unencHasRx       bool
 
 	die       chan struct{}
 	closeOnce sync.Once
 
-	// dialer holds client-side resumption state (nil on the listener side).
 	dialer atomic.Pointer[dialer]
 
 	hooksMu    sync.Mutex
 	closeHooks []func()
 
-	// Shared ARQ timer: one goroutine/ticker per session scans only the
-	// channels that currently have unacknowledged data.
-	arqOnce sync.Once
-	arqMu   sync.Mutex
-	arqSet  map[*Channel]struct{}
-
 	pingSeq              atomic.Uint32
+	txPacketCount        atomic.Uint64
 	unknownChannelErrors atomic.Uint32
 	closed               atomic.Bool
 	suspended            atomic.Bool
@@ -125,13 +148,29 @@ type Config struct {
 	KeepAliveTimeout        time.Duration
 	MaxUnknownChannelErrors uint32 // default 128; closes session when exceeded (non-reliable mode)
 
-	// Reliability Engine (ARQ)
-	Reliability                 bool          // Enable ARQ, stream offsets, in-order reassembly, and ACKs
-	RetransmitTimeout           time.Duration // Base RTO
-	MaxRetransmit               int           // Max attempts before closing channel
-	AckInterval                 time.Duration // Delay ACK window
-	StreamingAckRatio           uint32        // Acknowledge every Nth in-order packet during continuous bursts
+	// Reliability Engine (RFC 9002 RTT estimation, SACK, Fast Retransmit, PTO)
+	Reliability                 bool          // Enable ARQ, stream offsets, in-order reassembly, SACK, and CC
+	RetransmitTimeout           time.Duration // Initial RTT / base RTO before first RTT sample
+	MaxRetransmit               int           // Max retransmit attempts before closing channel
+	AckInterval                 time.Duration // Delayed ACK window (max 25ms)
+	StreamingAckRatio           uint32        // Acknowledge every Nth ack-eliciting packet (default 2)
 	ImmediateACKForLargePackets bool          // default false
+
+	// Congestion Control (active when Reliability is true; default CUBIC)
+	CongestionControl CongestionAlgorithm
+
+	// Cryptography (Protocol v3 AEAD + Header Protection)
+	CipherSuite   CipherSuite
+	VerifyPeerKey func(ed25519.PublicKey) error // Optional peer Ed25519 key verifier
+
+	// Stateless DoS & Session-Table Exhaustion Protection (Listen / ListenPacket)
+	StatelessRetry        StatelessRetryMode
+	RetryTriggerThreshold int
+	MaxSessions           int
+
+	// Rotating Session IDs (unlinkable across migrations / periodic rotation)
+	SessionIDPoolSize      int    // Spare uncorrelated SessionIDs issued per session (default 4)
+	SessionIDRotatePackets uint64 // Optional automatic rotation every N TX packets (0 = manual & on-resume only)
 
 	// Resumption Configuration
 	AllowConnectionResumption bool
@@ -162,6 +201,13 @@ func DefaultConfig() *Config {
 		AckInterval:                 10 * time.Millisecond,
 		StreamingAckRatio:           2,
 		ImmediateACKForLargePackets: false,
+		CongestionControl:           CongestionDefault,
+		CipherSuite:                 CipherAuto,
+		StatelessRetry:              RetryAuto,
+		RetryTriggerThreshold:       DefaultRetryTriggerThreshold,
+		MaxSessions:                 DefaultMaxSessions,
+		SessionIDPoolSize:           DefaultSessionIDPoolSize,
+		SessionIDRotatePackets:      0,
 		AllowConnectionResumption:   false,
 		ConnectionResumeTimeout:     5 * time.Second,
 		LingerOnCloseSession:        false,
@@ -171,14 +217,14 @@ func DefaultConfig() *Config {
 }
 
 func NewSession(conn io.ReadWriteCloser, cfg *Config) *Session {
-	return newSession(conn, cfg, 0, sessionAuth{})
+	return newSession(conn, cfg, 0, nil, false)
 }
 
 func NewSessionWithID(conn io.ReadWriteCloser, cfg *Config, id uint64) *Session {
-	return newSession(conn, cfg, id, sessionAuth{})
+	return newSession(conn, cfg, id, nil, false)
 }
 
-func newSession(conn io.ReadWriteCloser, cfg *Config, id uint64, auth sessionAuth) *Session {
+func newSession(conn io.ReadWriteCloser, cfg *Config, id uint64, crypto *packetCrypto, isServer bool) *Session {
 	if cfg == nil {
 		cfg = DefaultConfig()
 	}
@@ -188,8 +234,8 @@ func newSession(conn io.ReadWriteCloser, cfg *Config, id uint64, auth sessionAut
 	if cfg.MaxFrameDataSize == 0 {
 		cfg.MaxFrameDataSize = DEFAULT_MAX_FRAME_DATA_LEN
 	}
-	if cfg.MaxFrameDataSize > MaxAllocSize {
-		cfg.MaxFrameDataSize = MaxAllocSize
+	if cfg.MaxFrameDataSize > MaxAllocSize-64 {
+		cfg.MaxFrameDataSize = MaxAllocSize - 64
 	}
 	if cfg.InitialStreamWindow == 0 {
 		cfg.InitialStreamWindow = DefaultInitialStreamWindow
@@ -224,25 +270,405 @@ func newSession(conn io.ReadWriteCloser, cfg *Config, id uint64, auth sessionAut
 	if cfg.ChannelCloseTimeout == 0 {
 		cfg.ChannelCloseTimeout = DefaultChannelCloseTimeout
 	}
+	if cfg.SessionIDPoolSize <= 0 {
+		cfg.SessionIDPoolSize = DefaultSessionIDPoolSize
+	}
+	if cfg.SessionIDPoolSize > maxActiveSessionIDs {
+		cfg.SessionIDPoolSize = maxActiveSessionIDs
+	}
 
 	s := &Session{
-		id:       id,
-		config:   cfg,
-		auth:     auth,
-		conn:     conn,
-		channels: make(map[uint32]*Channel),
-		die:      make(chan struct{}),
+		config:     cfg,
+		crypto:     crypto,
+		conn:       conn,
+		channels:   make(map[uint32]*Channel),
+		ackTracker: newAckTracker(int(cfg.StreamingAckRatio)),
+		die:        make(chan struct{}),
+	}
+	s.txSessionID.Store(id)
+	s.sidMgr.active[0] = sessionIDEntry{seq: 0, id: id}
+	s.sidMgr.activeCount = 1
+	s.sidMgr.nextSeq = 1
+	s.sidMgr.poolSize = cfg.SessionIDPoolSize
+	s.sidMgr.isServer = isServer
+
+	if cfg.Reliability {
+		s.initRecoveryLocked(conn)
 	}
 
 	s.flow.init(int32(cfg.InitialSessionWindow), s)
 	s.writer = newWriteScheduler(s, conn, int(cfg.MaxWriteBufferSize))
 
+	if lr := s.recovery.Load(); lr != nil {
+		go lr.runLoop()
+	}
 	go s.readLoop(conn)
 	if cfg.KeepAlive && cfg.KeepAliveInterval > 0 {
 		go s.keepAliveLoop()
 	}
 	return s
 }
+
+func (s *Session) initRecoveryLocked(conn io.ReadWriteCloser) *lossRecovery {
+	mss := int(s.config.MaxFrameDataSize) + FrameHeaderLen
+	if dw, ok := conn.(datagramWriter); ok && dw.maxDatagramSize() > 0 {
+		mss = dw.maxDatagramSize()
+	}
+	if mss > 65535 {
+		mss = 65535
+	}
+	lr := newLossRecovery(s, mss)
+	s.recovery.Store(lr)
+	return lr
+}
+
+func (s *Session) ensureRecovery() *lossRecovery {
+	if lr := s.recovery.Load(); lr != nil {
+		return lr
+	}
+	s.recoveryOnce.Do(func() {
+		if s.recovery.Load() != nil || s.isClosed() {
+			return
+		}
+		lr := s.initRecoveryLocked(s.getConn())
+		go lr.runLoop()
+	})
+	return s.recovery.Load()
+}
+
+func (s *Session) getRecovery() *lossRecovery {
+	return s.recovery.Load()
+}
+
+// ============================================================================
+// ROTATING SESSION IDs (NEW_SESSION_ID / RETIRE_SESSION_ID)
+// ============================================================================
+
+func (s *Session) attachSessionIDHooks(allocFn func() uint64, retireFn func(uint64)) {
+	s.sidMgr.mu.Lock()
+	s.sidMgr.onAllocate = allocFn
+	s.sidMgr.onRetire = retireFn
+	s.sidMgr.mu.Unlock()
+	s.replenishSessionIDs()
+}
+
+func (s *Session) replenishSessionIDs() {
+	if s.isClosed() {
+		return
+	}
+	var toSend [maxActiveSessionIDs]writeFrame
+	nSend := 0
+
+	s.sidMgr.mu.Lock()
+	if !s.sidMgr.isServer || s.sidMgr.onAllocate == nil {
+		s.sidMgr.mu.Unlock()
+		return
+	}
+	target := s.sidMgr.poolSize
+	if target > maxActiveSessionIDs {
+		target = maxActiveSessionIDs
+	}
+	for s.sidMgr.activeCount < target {
+		allocFn := s.sidMgr.onAllocate
+		s.sidMgr.mu.Unlock()
+		newID := allocFn()
+		s.sidMgr.mu.Lock()
+		if newID == 0 || s.isClosed() || s.sidMgr.activeCount >= target {
+			if newID != 0 && s.sidMgr.onRetire != nil {
+				retFn := s.sidMgr.onRetire
+				s.sidMgr.mu.Unlock()
+				retFn(newID)
+				s.sidMgr.mu.Lock()
+			}
+			break
+		}
+		seq := s.sidMgr.nextSeq
+		s.sidMgr.nextSeq++
+		s.sidMgr.active[s.sidMgr.activeCount] = sessionIDEntry{seq: seq, id: newID}
+		s.sidMgr.activeCount++
+		if nSend < len(toSend) {
+			toSend[nSend] = writeFrame{
+				flag:        FLG_NEW_SID,
+				seq:         seq,
+				sid:         newID,
+				retirePrior: s.sidMgr.retirePriorTo,
+			}
+			nSend++
+		}
+	}
+	s.sidMgr.mu.Unlock()
+
+	for i := 0; i < nSend; i++ {
+		s.writeControlFrameNonBlocking(toSend[i])
+	}
+}
+
+func (s *Session) isValidRxSessionID(sid uint64) bool {
+	if sid == s.txSessionID.Load() {
+		return true
+	}
+	s.sidMgr.mu.RLock()
+	if sid == s.sidMgr.prevTxSID && sid != 0 {
+		s.sidMgr.mu.RUnlock()
+		return true
+	}
+	for i := 0; i < s.sidMgr.activeCount; i++ {
+		if s.sidMgr.active[i].id == sid {
+			s.sidMgr.mu.RUnlock()
+			return true
+		}
+	}
+	s.sidMgr.mu.RUnlock()
+	return false
+}
+
+func (s *Session) onPeerUsedSessionID(sid uint64) {
+	cur := s.txSessionID.Load()
+	if sid == cur {
+		// Once client receives a packet carrying its new active SID, clear grace prevTxSID.
+		s.sidMgr.mu.RLock()
+		hasPrev := s.sidMgr.prevTxSID != 0
+		s.sidMgr.mu.RUnlock()
+		if hasPrev {
+			s.sidMgr.mu.Lock()
+			s.sidMgr.prevTxSID = 0
+			s.sidMgr.mu.Unlock()
+		}
+		return
+	}
+	s.sidMgr.mu.Lock()
+	if s.sidMgr.isServer {
+		for i := 0; i < s.sidMgr.activeCount; i++ {
+			if s.sidMgr.active[i].id == sid {
+				s.sidMgr.txSeq = s.sidMgr.active[i].seq
+				s.txSessionID.Store(sid)
+				break
+			}
+		}
+	}
+	s.sidMgr.mu.Unlock()
+}
+
+func (s *Session) onNewSessionID(seq, retirePrior, sid uint64) {
+	if sid == 0 {
+		return
+	}
+	var retireSeqs [maxActiveSessionIDs]uint64
+	nRetire := 0
+
+	s.sidMgr.mu.Lock()
+	if seq >= s.sidMgr.retirePriorTo {
+		exists := false
+		for i := 0; i < s.sidMgr.activeCount; i++ {
+			if s.sidMgr.active[i].seq == seq || s.sidMgr.active[i].id == sid {
+				exists = true
+				break
+			}
+		}
+		if !exists && s.sidMgr.activeCount < maxActiveSessionIDs {
+			s.sidMgr.active[s.sidMgr.activeCount] = sessionIDEntry{seq: seq, id: sid}
+			s.sidMgr.activeCount++
+		}
+	}
+	if retirePrior > s.sidMgr.retirePriorTo {
+		s.sidMgr.retirePriorTo = retirePrior
+		// If our active txSeq is being retired, switch to the lowest valid entry.
+		if s.sidMgr.txSeq < retirePrior {
+			for i := 0; i < s.sidMgr.activeCount; i++ {
+				if s.sidMgr.active[i].seq >= retirePrior {
+					s.sidMgr.prevTxSID = s.txSessionID.Load()
+					s.sidMgr.txSeq = s.sidMgr.active[i].seq
+					s.txSessionID.Store(s.sidMgr.active[i].id)
+					break
+				}
+			}
+		}
+		dst := 0
+		for i := 0; i < s.sidMgr.activeCount; i++ {
+			e := s.sidMgr.active[i]
+			if e.seq < retirePrior && e.seq != s.sidMgr.txSeq {
+				if nRetire < len(retireSeqs) {
+					retireSeqs[nRetire] = e.seq
+					nRetire++
+				}
+				continue
+			}
+			s.sidMgr.active[dst] = e
+			dst++
+		}
+		s.sidMgr.activeCount = dst
+	}
+	s.sidMgr.mu.Unlock()
+
+	for i := 0; i < nRetire; i++ {
+		s.writeControlFrameNonBlocking(writeFrame{flag: FLG_RETIRE_SID, seq: retireSeqs[i]})
+	}
+}
+
+func (s *Session) onRetireSessionID(seq uint64) {
+	var retiredID uint64
+	var retireFn func(uint64)
+
+	s.sidMgr.mu.Lock()
+	if s.sidMgr.activeCount <= 1 {
+		s.sidMgr.mu.Unlock()
+		return
+	}
+	for i := 0; i < s.sidMgr.activeCount; i++ {
+		if s.sidMgr.active[i].seq == seq {
+			retiredID = s.sidMgr.active[i].id
+			copy(s.sidMgr.active[i:], s.sidMgr.active[i+1:s.sidMgr.activeCount])
+			s.sidMgr.activeCount--
+			s.sidMgr.active[s.sidMgr.activeCount] = sessionIDEntry{}
+			if s.sidMgr.txSeq == seq && s.sidMgr.activeCount > 0 {
+				s.sidMgr.txSeq = s.sidMgr.active[0].seq
+				s.txSessionID.Store(s.sidMgr.active[0].id)
+			}
+			retireFn = s.sidMgr.onRetire
+			break
+		}
+	}
+	isSrv := s.sidMgr.isServer
+	s.sidMgr.mu.Unlock()
+
+	if retiredID != 0 && retireFn != nil {
+		retireFn(retiredID)
+	}
+	if isSrv && retiredID != 0 {
+		s.replenishSessionIDs()
+	}
+}
+
+// RotateSessionID switches the session to an uncorrelated spare Session ID
+// previously issued by the peer and retires the old Session ID.
+func (s *Session) RotateSessionID() error {
+	if s.isClosed() {
+		return ErrSessionClosed
+	}
+	oldSeq, _, ok := s.rotateSessionIDInternal()
+	if !ok {
+		return ErrNoSpareSessionID
+	}
+	s.writeControlFrameNonBlocking(writeFrame{flag: FLG_RETIRE_SID, seq: oldSeq})
+	return nil
+}
+
+func (s *Session) rotateSessionIDInternal() (oldSeq uint64, newSID uint64, ok bool) {
+	s.sidMgr.mu.Lock()
+	defer s.sidMgr.mu.Unlock()
+
+	if s.sidMgr.activeCount < 2 {
+		return 0, 0, false
+	}
+	curIdx := -1
+	nextIdx := -1
+	for i := 0; i < s.sidMgr.activeCount; i++ {
+		if s.sidMgr.active[i].seq == s.sidMgr.txSeq {
+			curIdx = i
+		} else if nextIdx == -1 || s.sidMgr.active[i].seq < s.sidMgr.active[nextIdx].seq {
+			nextIdx = i
+		}
+	}
+	if nextIdx == -1 {
+		return 0, 0, false
+	}
+
+	oldSeq = s.sidMgr.txSeq
+	oldID := s.txSessionID.Load()
+	next := s.sidMgr.active[nextIdx]
+
+	s.sidMgr.prevTxSID = oldID
+	s.sidMgr.txSeq = next.seq
+	s.txSessionID.Store(next.id)
+
+	// Remove old entry from client's active pool (still accepted via prevTxSID until server follows).
+	if curIdx >= 0 {
+		copy(s.sidMgr.active[curIdx:], s.sidMgr.active[curIdx+1:s.sidMgr.activeCount])
+		s.sidMgr.activeCount--
+		s.sidMgr.active[s.sidMgr.activeCount] = sessionIDEntry{}
+	}
+	return oldSeq, next.id, true
+}
+
+func (s *Session) peekNextSessionIDForResume() (candidateSID uint64, hasSpare bool) {
+	s.sidMgr.mu.RLock()
+	defer s.sidMgr.mu.RUnlock()
+
+	if s.sidMgr.activeCount < 2 {
+		return s.txSessionID.Load(), false
+	}
+	nextIdx := -1
+	for i := 0; i < s.sidMgr.activeCount; i++ {
+		if s.sidMgr.active[i].seq == s.sidMgr.txSeq {
+			continue
+		}
+		if nextIdx == -1 || s.sidMgr.active[i].seq < s.sidMgr.active[nextIdx].seq {
+			nextIdx = i
+		}
+	}
+	if nextIdx == -1 {
+		return s.txSessionID.Load(), false
+	}
+	return s.sidMgr.active[nextIdx].id, true
+}
+
+func (s *Session) commitResumedSessionID(newSID uint64) (oldSeq uint64, rotated bool) {
+	s.sidMgr.mu.Lock()
+	defer s.sidMgr.mu.Unlock()
+
+	curID := s.txSessionID.Load()
+	if newSID == 0 || newSID == curID {
+		return 0, false
+	}
+	curIdx := -1
+	nextIdx := -1
+	for i := 0; i < s.sidMgr.activeCount; i++ {
+		if s.sidMgr.active[i].seq == s.sidMgr.txSeq {
+			curIdx = i
+		}
+		if s.sidMgr.active[i].id == newSID {
+			nextIdx = i
+		}
+	}
+	if nextIdx == -1 {
+		return 0, false
+	}
+
+	oldSeq = s.sidMgr.txSeq
+	s.sidMgr.prevTxSID = curID
+	s.sidMgr.txSeq = s.sidMgr.active[nextIdx].seq
+	s.txSessionID.Store(newSID)
+	if curIdx >= 0 && curIdx != nextIdx {
+		copy(s.sidMgr.active[curIdx:], s.sidMgr.active[curIdx+1:s.sidMgr.activeCount])
+		s.sidMgr.activeCount--
+		s.sidMgr.active[s.sidMgr.activeCount] = sessionIDEntry{}
+	}
+	return oldSeq, true
+}
+
+func (s *Session) onPacketTransmitted() {
+	limit := s.config.SessionIDRotatePackets
+	if limit == 0 {
+		return
+	}
+	if s.txPacketCount.Add(1)%limit == 0 {
+		_ = s.RotateSessionID()
+	}
+}
+
+func (s *Session) activeSessionIDsSnapshot() []uint64 {
+	s.sidMgr.mu.RLock()
+	out := make([]uint64, s.sidMgr.activeCount)
+	for i := 0; i < s.sidMgr.activeCount; i++ {
+		out[i] = s.sidMgr.active[i].id
+	}
+	s.sidMgr.mu.RUnlock()
+	return out
+}
+
+// ============================================================================
+// CHANNELS & WRITE HELPERS
+// ============================================================================
 
 func (s *Session) OpenChannel(label string) (*Channel, error) {
 	if s.isClosed() {
@@ -268,81 +694,6 @@ func (s *Session) OpenChannel(label string) (*Channel, error) {
 	s.channels[id] = ch
 	s.channelsMu.Unlock()
 	return ch, nil
-}
-
-func (s *Session) ensureARQ() {
-	s.arqOnce.Do(func() {
-		s.arqMu.Lock()
-		if !s.isClosed() && s.arqSet == nil {
-			s.arqSet = make(map[*Channel]struct{})
-		}
-		s.arqMu.Unlock()
-		if !s.isClosed() {
-			go s.arqLoop()
-		}
-	})
-}
-
-func (s *Session) arqAdd(ch *Channel) {
-	s.arqMu.Lock()
-	if s.isClosed() {
-		s.arqMu.Unlock()
-		return
-	}
-	if s.arqSet == nil {
-		s.arqSet = make(map[*Channel]struct{})
-	}
-	s.arqSet[ch] = struct{}{}
-	s.arqMu.Unlock()
-}
-
-func (s *Session) arqRemove(ch *Channel) {
-	s.arqMu.Lock()
-	delete(s.arqSet, ch)
-	s.arqMu.Unlock()
-}
-
-func (s *Session) arqLoop() {
-	rto := s.config.RetransmitTimeout
-	tick := rto / 2
-	if tick < time.Millisecond {
-		tick = time.Millisecond
-	}
-	ticker := time.NewTicker(tick)
-	defer ticker.Stop()
-
-	var batch []*Channel
-	for {
-		select {
-		case <-s.die:
-			return
-		case <-ticker.C:
-		}
-		if s.suspended.Load() {
-			continue
-		}
-
-		batch = batch[:0]
-		s.arqMu.Lock()
-		for ch := range s.arqSet {
-			batch = append(batch, ch)
-		}
-		s.arqMu.Unlock()
-
-		for i, ch := range batch {
-			ch.unackedMu.Lock()
-			if ch.unackedLenLocked() == 0 {
-				ch.inARQ = false
-				s.arqRemove(ch)
-				ch.unackedMu.Unlock()
-				ch.maybeFinalize()
-			} else {
-				ch.unackedMu.Unlock()
-				ch.checkRetransmissions(rto)
-			}
-			batch[i] = nil
-		}
-	}
 }
 
 func (s *Session) getChannel(id uint32) *Channel {
@@ -429,6 +780,61 @@ func (s *Session) writeDataFrameNonBlocking(f writeFrame) bool {
 	}
 }
 
+func (s *Session) sendSessionAck() {
+	s.ackTracker.mu.Lock()
+	if s.ackTracker.closed {
+		s.ackTracker.mu.Unlock()
+		return
+	}
+	if t := s.ackTracker.ackTimer.Load(); t != nil {
+		t.Stop()
+	}
+	s.ackTracker.mu.Unlock()
+
+	if !s.ackTracker.ackPending.CompareAndSwap(false, true) {
+		return
+	}
+	frame := writeFrame{
+		flag: FLG_ACK,
+		meta: &s.ackTracker,
+	}
+	if !s.writeControlFrameNonBlocking(frame) {
+		s.ackTracker.ackPending.Store(false)
+	}
+}
+
+func (s *Session) scheduleDelayedSessionAck() {
+	if s.ackTracker.ackPending.Load() || s.isClosed() {
+		return
+	}
+	interval := s.config.AckInterval
+	if interval <= 0 {
+		s.sendSessionAck()
+		return
+	}
+	if interval > maxAckDelayCap {
+		interval = maxAckDelayCap
+	}
+
+	s.ackTracker.mu.Lock()
+	if s.ackTracker.closed || s.isClosed() {
+		s.ackTracker.mu.Unlock()
+		return
+	}
+	if t := s.ackTracker.ackTimer.Load(); t != nil {
+		t.Reset(interval)
+		s.ackTracker.mu.Unlock()
+		return
+	}
+	t := time.AfterFunc(interval, func() {
+		if !s.isClosed() {
+			s.sendSessionAck()
+		}
+	})
+	s.ackTracker.ackTimer.Store(t)
+	s.ackTracker.mu.Unlock()
+}
+
 func (s *Session) creditDiscarded(n uint32) {
 	if s.config.Reliability || !s.flow.enabled || n == 0 {
 		return
@@ -444,6 +850,10 @@ func (s *Session) onUnknownChannelData(dataLength uint32) bool {
 	}
 	return false
 }
+
+// ============================================================================
+// READ LOOPS & VARINT FRAME DISPATCH
+// ============================================================================
 
 func (s *Session) readLoop(c io.ReadWriteCloser) {
 	if c == nil {
@@ -470,8 +880,256 @@ func (s *Session) drainLingeringStream(c io.ReadWriteCloser) {
 	}
 }
 
+// processPacketFrames decodes all varint-encoded frames inside a decrypted packet.
+// If slabPtr != nil and a single DATA frame spans >= 50% of the slab, ownership of
+// *slabPtr is handed off zero-copy to the channel and *slabPtr is set to nil.
+func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64) (closed bool, malformed bool) {
+	pos := 0
+	ackEliciting := false
+	acceptPacket := true
+	now := time.Now()
+	var af ackFrame
+
+	for pos < len(plain) {
+		ft := plain[pos]
+		pos++
+
+		switch {
+		case ft == frameTypePadding:
+			continue
+
+		case ft == frameTypeAck:
+			n, ok := parseAckFrame(plain[pos:], &af)
+			if !ok {
+				return false, true
+			}
+			pos += n
+			if lr := s.getRecovery(); lr != nil {
+				lr.onAckReceived(&af, now)
+			}
+
+		case ft >= frameTypeStreamBase && ft <= frameTypeStreamBase|frameStreamBitFin|frameStreamBitOff|frameStreamBitLen:
+			ackEliciting = true
+			isFin := (ft & frameStreamBitFin) != 0
+			hasOff := (ft & frameStreamBitOff) != 0
+			hasLen := (ft & frameStreamBitLen) != 0
+
+			chID64, n, ok := readVarint(plain[pos:])
+			if !ok || chID64 > 0xFFFFFFFF {
+				return false, true
+			}
+			pos += n
+			chID := uint32(chID64)
+
+			var offset uint64
+			if hasOff {
+				offset, n, ok = readVarint(plain[pos:])
+				if !ok {
+					return false, true
+				}
+				pos += n
+			}
+
+			var dataLen uint64
+			if hasLen {
+				dataLen, n, ok = readVarint(plain[pos:])
+				if !ok {
+					return false, true
+				}
+				pos += n
+			} else {
+				dataLen = uint64(len(plain) - pos)
+			}
+
+			if dataLen > uint64(s.config.MaxFrameDataSize) || dataLen > uint64(MaxAllocSize) || uint64(len(plain)-pos) < dataLen {
+				return false, true
+			}
+
+			payload := plain[pos : pos+int(dataLen)]
+			pos += int(dataLen)
+
+			ch := s.getChannel(chID)
+			if ch == nil {
+				if s.config.Reliability {
+					// Channel not open locally yet: do not ACK this packet so RFC 9002
+					// retransmission delivers it once the peer opens the channel.
+					acceptPacket = false
+				} else if dataLen > 0 {
+					if s.onUnknownChannelData(uint32(dataLen)) {
+						return true, false
+					}
+				}
+				continue
+			}
+
+			if dataLen > 0 {
+				if slabPtr != nil && *slabPtr != nil && pos == len(plain) && int(dataLen)*2 >= cap(**slabPtr) {
+					slab := *slabPtr
+					*slabPtr = nil
+					if s.config.Reliability {
+						if !ch.feedReliablePayload(offset, payload, slab, uint32(dataLen)) {
+							acceptPacket = false
+						}
+					} else if err := ch.feedPayload(payload, slab); err == io.ErrClosedPipe {
+						s.creditDiscarded(uint32(dataLen))
+					}
+				} else {
+					pCopy := defaultAllocator.Get(int(dataLen))
+					copy(*pCopy, payload)
+					if s.config.Reliability {
+						if !ch.feedReliable(offset, pCopy, uint32(dataLen)) {
+							acceptPacket = false
+						}
+					} else if err := ch.feed(pCopy); err != nil {
+						_ = defaultAllocator.Put(pCopy)
+						if err == io.ErrClosedPipe {
+							s.creditDiscarded(uint32(dataLen))
+						}
+					}
+				}
+			}
+
+			if isFin {
+				if s.config.Reliability {
+					ch.handleFinReliable(offset + dataLen)
+				} else {
+					ch.remoteClose()
+				}
+			}
+
+		case ft == frameTypeMaxData:
+			ackEliciting = true
+			delta, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false, true
+			}
+			pos += n
+			cum, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false, true
+			}
+			pos += n
+			s.flow.OnWindowUpdate(uint32(delta), cum)
+
+		case ft == frameTypeMaxStreamData:
+			ackEliciting = true
+			chID64, n, ok := readVarint(plain[pos:])
+			if !ok || chID64 > 0xFFFFFFFF {
+				return false, true
+			}
+			pos += n
+			delta, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false, true
+			}
+			pos += n
+			cum, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false, true
+			}
+			pos += n
+			if ch := s.getChannel(uint32(chID64)); ch != nil {
+				ch.flow.OnWindowUpdate(uint32(delta), cum)
+			}
+
+		case ft == frameTypeResetStream:
+			ackEliciting = true
+			chID64, n, ok := readVarint(plain[pos:])
+			if !ok || chID64 > 0xFFFFFFFF {
+				return false, true
+			}
+			pos += n
+			if ch := s.getChannel(uint32(chID64)); ch != nil {
+				ch.peerReset()
+			}
+
+		case ft == frameTypePing:
+			ackEliciting = true
+			seq, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false, true
+			}
+			pos += n
+			select {
+			case s.writer.ctrlQueue <- writeFrame{flag: FLG_PONG, chID: uint32(seq)}:
+			default:
+			}
+
+		case ft == frameTypePong:
+			_, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false, true
+			}
+			pos += n
+
+		case ft == frameTypeGoAway:
+			s.goAwayRecv.Store(true)
+			s.Close()
+			return true, false
+
+		case ft == frameTypeNewSessionID:
+			ackEliciting = true
+			seq, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false, true
+			}
+			pos += n
+			retirePrior, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false, true
+			}
+			pos += n
+			if len(plain)-pos < 8 {
+				return false, true
+			}
+			newSID := binary.BigEndian.Uint64(plain[pos : pos+8])
+			pos += 8
+			s.onNewSessionID(seq, retirePrior, newSID)
+
+		case ft == frameTypeRetireSessionID:
+			ackEliciting = true
+			seq, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false, true
+			}
+			pos += n
+			s.onRetireSessionID(seq)
+
+		default:
+			return false, true
+		}
+	}
+
+	if s.config.Reliability && acceptPacket {
+		immediate := s.ackTracker.record(pn, now, ackEliciting)
+		if ackEliciting {
+			if immediate {
+				s.sendSessionAck()
+			} else {
+				s.scheduleDelayedSessionAck()
+			}
+		}
+	}
+	return false, false
+}
+
+func (s *Session) unprotectRaw(pkt []byte, pnOffset int) ([]byte, uint64, error) {
+	pnLen := int(pkt[0]&shortFlagPNLenMask) + 1
+	hdrLen := pnOffset + pnLen
+	if len(pkt) < hdrLen {
+		return nil, 0, ErrMalformedPacket
+	}
+	trunc := readTruncatedPN(pkt[pnOffset:hdrLen], pnLen)
+	pn := decodePacketNumber(s.unencLargestRxPN, s.unencHasRx, trunc, pnLen)
+	if !s.unencHasRx || pn > s.unencLargestRxPN {
+		s.unencLargestRxPN = pn
+		s.unencHasRx = true
+	}
+	return pkt[hdrLen:], pn, nil
+}
+
 func (s *Session) streamReadLoop(c io.ReadWriteCloser) {
-	var header [FrameHeaderLen]byte
+	var hdrBuf [MaxShortHeaderLen]byte
 
 	for {
 		if s.isClosed() {
@@ -481,7 +1139,7 @@ func (s *Session) streamReadLoop(c io.ReadWriteCloser) {
 			return
 		}
 
-		if _, err := io.ReadFull(c, header[:]); err != nil {
+		if _, err := io.ReadFull(c, hdrBuf[:ShortHeaderBaseLen]); err != nil {
 			if s.lingering.Load() {
 				_ = c.Close()
 				return
@@ -490,126 +1148,72 @@ func (s *Session) streamReadLoop(c io.ReadWriteCloser) {
 			return
 		}
 
-		dataLength := binary.BigEndian.Uint32(header[0:4])
-		sessionID := binary.BigEndian.Uint64(header[4:12])
-		flag := header[12]
-		channelID := binary.BigEndian.Uint32(header[13:17])
-		offset := binary.BigEndian.Uint64(header[17:25])
-
-		if sessionID != s.id {
-			s.handleDisconnect(c)
-			return
-		}
-		if flag != FLG_DATA && flag != FLG_UPD && dataLength != 0 {
+		flags := hdrBuf[0]
+		if !isShortHeader(flags) || (flags&shortFlagHasLength) == 0 {
 			s.handleDisconnect(c)
 			return
 		}
 
-		switch flag {
-		case FLG_DATA:
-			if dataLength == 0 {
-				continue
-			}
-			if dataLength > s.config.MaxFrameDataSize || dataLength > MaxAllocSize {
-				s.handleDisconnect(c)
-				return
-			}
-
-			pNewbuf := defaultAllocator.Get(int(dataLength))
-			if _, err := io.ReadFull(c, *pNewbuf); err != nil {
-				_ = defaultAllocator.Put(pNewbuf)
-				if s.lingering.Load() {
-					_ = c.Close()
-					return
-				}
-				s.handleDisconnect(c)
-				return
-			}
-			s.rxActivity.Store(true)
-
-			ch := s.getChannel(channelID)
-			if ch == nil {
-				_ = defaultAllocator.Put(pNewbuf)
-				if s.onUnknownChannelData(dataLength) {
-					return
-				}
-				continue
-			}
-
-			if s.config.Reliability {
-				ch.feedReliable(offset, pNewbuf, dataLength)
-			} else if err := ch.feed(pNewbuf); err != nil {
-				_ = defaultAllocator.Put(pNewbuf)
-				if err == io.ErrClosedPipe {
-					s.creditDiscarded(dataLength)
-				}
-			}
-
-		case FLG_ACK:
-			s.rxActivity.Store(true)
-			if s.config.Reliability {
-				if ch := s.getChannel(channelID); ch != nil {
-					ch.onAck(offset)
-				}
-			}
-
-		case FLG_UPD:
-			s.rxActivity.Store(true)
-			if channelID == 0 {
-				s.flow.OnWindowUpdate(dataLength, offset)
-			} else if ch := s.getChannel(channelID); ch != nil {
-				ch.flow.OnWindowUpdate(dataLength, offset)
-			}
-
-		case FLG_FIN:
-			s.rxActivity.Store(true)
-			if ch := s.getChannel(channelID); ch != nil {
-				if s.config.Reliability {
-					ch.handleFinReliable(offset)
-				} else {
-					ch.remoteClose()
-				}
-			}
-
-		case FLG_RST:
-			if !s.auth.verifyRstTag(channelID, offset) {
-				continue
-			}
-			s.rxActivity.Store(true)
-			if ch := s.getChannel(channelID); ch != nil {
-				ch.peerReset()
-			}
-
-		case FLG_PING:
-			if !s.auth.verifyPingTag(channelID, offset) {
-				continue
-			}
-			s.rxActivity.Store(true)
-			select {
-			case s.writer.ctrlQueue <- writeFrame{flag: FLG_PONG, chID: channelID, offset: s.auth.txPongTag(channelID)}:
-			default:
-			}
-
-		case FLG_GOAWAY:
-			if !s.auth.verifyGoAway(offset) {
-				continue
-			}
-			s.rxActivity.Store(true)
-			s.goAwayRecv.Store(true)
-			s.Close()
+		sid := binary.BigEndian.Uint64(hdrBuf[1:9])
+		if !s.isValidRxSessionID(sid) {
+			s.handleDisconnect(c)
 			return
+		}
 
-		case FLG_PONG:
-			if s.auth.verifyPongTag(channelID, offset) {
-				s.rxActivity.Store(true)
+		pktLen64, vn, err := readVarintInto(c, hdrBuf[:], ShortHeaderBaseLen)
+		if err != nil {
+			if s.lingering.Load() {
+				_ = c.Close()
+				return
 			}
+			s.handleDisconnect(c)
+			return
+		}
 
-		case FLG_NOOP:
-			if !s.auth.enabled {
-				s.rxActivity.Store(true)
+		pnOffset := ShortHeaderBaseLen + vn
+		hdrSlice := hdrBuf[:pnOffset]
+		if pktLen64 == 0 || pktLen64 > uint64(MaxAllocSize-pnOffset) {
+			s.handleDisconnect(c)
+			return
+		}
+		pktLen := int(pktLen64)
+
+		pBuf := defaultAllocator.Get(pnOffset + pktLen)
+		copy((*pBuf)[:pnOffset], hdrSlice)
+		if _, err := io.ReadFull(c, (*pBuf)[pnOffset:pnOffset+pktLen]); err != nil {
+			_ = defaultAllocator.Put(pBuf)
+			if s.lingering.Load() {
+				_ = c.Close()
+				return
 			}
+			s.handleDisconnect(c)
+			return
+		}
 
-		default:
+		var plain []byte
+		var pn uint64
+		if s.crypto != nil {
+			plain, pn, err = s.crypto.unprotectAndOpen(*pBuf, pnOffset)
+		} else {
+			plain, pn, err = s.unprotectRaw(*pBuf, pnOffset)
+		}
+		if err != nil {
+			_ = defaultAllocator.Put(pBuf)
+			s.handleDisconnect(c)
+			return
+		}
+
+		s.rxActivity.Store(true)
+		s.onPeerUsedSessionID(sid)
+
+		closed, malformed := s.processPacketFrames(plain, &pBuf, pn)
+		if pBuf != nil {
+			_ = defaultAllocator.Put(pBuf)
+		}
+		if closed {
+			return
+		}
+		if malformed {
 			s.handleDisconnect(c)
 			return
 		}
@@ -631,155 +1235,66 @@ func (s *Session) datagramReadLoop(c io.ReadWriteCloser, pr packetReader) {
 		data := *pBuf
 		offsetInPacket := 0
 
-	frameLoop:
-		for offsetInPacket+FrameHeaderLen <= len(data) {
-			hdr := data[offsetInPacket : offsetInPacket+FrameHeaderLen]
-			dataLength := binary.BigEndian.Uint32(hdr[0:4])
-			sessionID := binary.BigEndian.Uint64(hdr[4:12])
-			flag := hdr[12]
-			channelID := binary.BigEndian.Uint32(hdr[13:17])
-			offset := binary.BigEndian.Uint64(hdr[17:25])
+		for offsetInPacket+ShortHeaderBaseLen <= len(data) {
+			flags := data[offsetInPacket]
+			if !isShortHeader(flags) {
+				break
+			}
+			sid := binary.BigEndian.Uint64(data[offsetInPacket+1 : offsetInPacket+9])
+			pnOffset := ShortHeaderBaseLen
+			var pktEnd int
 
-			payloadLen := 0
-			if flag == FLG_DATA {
-				if dataLength > s.config.MaxFrameDataSize || dataLength > MaxAllocSize {
-					break frameLoop
+			if (flags & shortFlagHasLength) != 0 {
+				pktLen64, n, ok := readVarint(data[offsetInPacket+ShortHeaderBaseLen:])
+				if !ok || pktLen64 == 0 {
+					break
 				}
-				payloadLen = int(dataLength)
-			} else if flag != FLG_UPD && dataLength != 0 {
-				break frameLoop
+				pnOffset += n
+				if uint64(len(data)-offsetInPacket-pnOffset) < pktLen64 {
+					break
+				}
+				pktEnd = offsetInPacket + pnOffset + int(pktLen64)
+			} else {
+				pktEnd = len(data)
 			}
 
-			frameEnd := offsetInPacket + FrameHeaderLen + payloadLen
-			if frameEnd > len(data) {
-				break frameLoop
-			}
-
-			if sessionID != s.id {
-				offsetInPacket = frameEnd
+			if !s.isValidRxSessionID(sid) {
+				offsetInPacket = pktEnd
 				continue
 			}
 
-			switch flag {
-			case FLG_DATA:
-				if dataLength == 0 {
-					offsetInPacket = frameEnd
-					continue
-				}
+			pktSlice := data[offsetInPacket:pktEnd]
+			var plain []byte
+			var pn uint64
+			if s.crypto != nil {
+				plain, pn, err = s.crypto.unprotectAndOpen(pktSlice, pnOffset)
+			} else {
+				plain, pn, err = s.unprotectRaw(pktSlice, pnOffset)
+			}
+			if err != nil {
+				// On datagram transports, silently discard forged/tampered/replayed packets.
+				offsetInPacket = pktEnd
+				continue
+			}
 
-				payload := data[offsetInPacket+FrameHeaderLen : frameEnd]
+			s.rxActivity.Store(true)
+			s.onPeerUsedSessionID(sid)
 
-				ch := s.getChannel(channelID)
-				if ch == nil {
-					if s.onUnknownChannelData(dataLength) {
-						_ = defaultAllocator.Put(pBuf)
-						return
-					}
-					offsetInPacket = frameEnd
-					continue
-				}
-				s.rxActivity.Store(true)
-
-				// Direct handoff only when this is the sole frame in the datagram AND
-				// the payload uses at least half the slab (prevents small-packet slab amplification).
-				if offsetInPacket == 0 && frameEnd == len(data) && int(dataLength)*2 >= cap(*pBuf) {
-					if s.config.Reliability {
-						ch.feedReliablePayload(offset, payload, pBuf, dataLength)
-					} else if err := ch.feedPayload(payload, pBuf); err == io.ErrClosedPipe {
-						s.creditDiscarded(dataLength)
-					}
-					pBuf = nil
-				} else {
-					pCopy := defaultAllocator.Get(int(dataLength))
-					copy(*pCopy, payload)
-					if s.config.Reliability {
-						ch.feedReliable(offset, pCopy, dataLength)
-					} else if err := ch.feed(pCopy); err != nil {
-						_ = defaultAllocator.Put(pCopy)
-						if err == io.ErrClosedPipe {
-							s.creditDiscarded(dataLength)
-						}
-					}
-				}
-
-			case FLG_ACK:
-				if s.config.Reliability {
-					if ch := s.getChannel(channelID); ch != nil {
-						s.rxActivity.Store(true)
-						ch.onAck(offset)
-					}
-				}
-
-			case FLG_UPD:
-				if channelID == 0 {
-					s.rxActivity.Store(true)
-					s.flow.OnWindowUpdate(dataLength, offset)
-				} else if ch := s.getChannel(channelID); ch != nil {
-					s.rxActivity.Store(true)
-					ch.flow.OnWindowUpdate(dataLength, offset)
-				}
-
-			case FLG_FIN:
-				if ch := s.getChannel(channelID); ch != nil {
-					s.rxActivity.Store(true)
-					if s.config.Reliability {
-						ch.handleFinReliable(offset)
-					} else {
-						ch.remoteClose()
-					}
-				}
-
-			case FLG_RST:
-				if !s.auth.verifyRstTag(channelID, offset) {
-					offsetInPacket = frameEnd
-					continue
-				}
-				if ch := s.getChannel(channelID); ch != nil {
-					s.rxActivity.Store(true)
-					ch.peerReset()
-				}
-
-			case FLG_PING:
-				if !s.auth.verifyPingTag(channelID, offset) {
-					offsetInPacket = frameEnd
-					continue
-				}
-				s.rxActivity.Store(true)
-				select {
-				case s.writer.ctrlQueue <- writeFrame{flag: FLG_PONG, chID: channelID, offset: s.auth.txPongTag(channelID)}:
-				default:
-				}
-
-			case FLG_GOAWAY:
-				if !s.auth.verifyGoAway(offset) {
-					offsetInPacket = frameEnd
-					continue
-				}
-				s.rxActivity.Store(true)
-				s.goAwayRecv.Store(true)
+			var slabPtr **[]byte
+			if offsetInPacket == 0 && pktEnd == len(data) {
+				slabPtr = &pBuf
+			}
+			closed, malformed := s.processPacketFrames(plain, slabPtr, pn)
+			if closed {
 				if pBuf != nil {
 					_ = defaultAllocator.Put(pBuf)
 				}
-				s.Close()
 				return
-
-			case FLG_PONG:
-				if s.auth.verifyPongTag(channelID, offset) {
-					s.rxActivity.Store(true)
-				}
-
-			case FLG_NOOP:
-				if !s.auth.enabled {
-					s.rxActivity.Store(true)
-				}
-
-			default:
-				// On datagram transports, never tear down the session on a single
-				// malformed/spoofed datagram; simply drop the rest of this packet.
-				break frameLoop
 			}
-
-			offsetInPacket = frameEnd
+			if malformed {
+				break
+			}
+			offsetInPacket = pktEnd
 		}
 
 		if pBuf != nil {
@@ -787,6 +1302,10 @@ func (s *Session) datagramReadLoop(c io.ReadWriteCloser, pr packetReader) {
 		}
 	}
 }
+
+// ============================================================================
+// KEEPALIVE, DISCONNECT, RESUMPTION & LIFECYCLE
+// ============================================================================
 
 func (s *Session) keepAliveLoop() {
 	interval := s.config.KeepAliveInterval
@@ -818,7 +1337,7 @@ func (s *Session) keepAliveLoop() {
 			}
 			seq := s.pingSeq.Add(1)
 			select {
-			case s.writer.ctrlQueue <- writeFrame{flag: FLG_PING, chID: seq, offset: s.auth.txPingTag(seq)}:
+			case s.writer.ctrlQueue <- writeFrame{flag: FLG_PING, chID: seq}:
 			default:
 			}
 		}
@@ -885,6 +1404,10 @@ func (s *Session) resumeWithConnection(conn io.ReadWriteCloser) {
 		_ = old.Close()
 	}
 
+	if lr := s.getRecovery(); lr != nil {
+		lr.onResume()
+	}
+
 	// Sync cumulative window updates and retransmit unacked frames on the new transport.
 	s.channelsMu.RLock()
 	chans := make([]*Channel, 0, len(s.channels))
@@ -918,7 +1441,33 @@ func (s *Session) wakeWaitingChannels() {
 }
 
 func (s *Session) ID() uint64 {
-	return s.id
+	return s.txSessionID.Load()
+}
+
+// CipherSuite returns the negotiated AEAD/HP cipher suite (CipherAuto if unencrypted raw session).
+func (s *Session) CipherSuite() CipherSuite {
+	if s.crypto == nil {
+		return CipherAuto
+	}
+	return s.crypto.suite
+}
+
+// RTT returns the current RFC 9002 smoothed RTT estimate (0 when Reliability is disabled).
+func (s *Session) RTT() time.Duration {
+	lr := s.getRecovery()
+	if lr == nil {
+		return 0
+	}
+	return time.Duration(lr.srttNs.Load())
+}
+
+// CongestionWindow returns the active congestion window in bytes (0 when CC is disabled).
+func (s *Session) CongestionWindow() int {
+	lr := s.getRecovery()
+	if lr == nil {
+		return 0
+	}
+	return int(lr.cwndAtomic.Load())
 }
 
 func (s *Session) addCloseHook(fn func()) {
@@ -969,10 +1518,6 @@ func (s *Session) Close() error {
 		s.channels = nil
 		s.channelsMu.Unlock()
 
-		s.arqMu.Lock()
-		s.arqSet = nil
-		s.arqMu.Unlock()
-
 		graceful := s.goAwayRecv.Load()
 		for _, ch := range activeChannels {
 			if graceful {
@@ -982,10 +1527,16 @@ func (s *Session) Close() error {
 			}
 		}
 
+		// Close writer and wait for final flush (GOAWAY) BEFORE closing recovery/ackTracker.
 		s.writer.Close()
 		select {
 		case <-s.writer.exited:
 		case <-time.After(2 * gracefulFlushTimeout):
+		}
+
+		s.ackTracker.close()
+		if lr := s.getRecovery(); lr != nil {
+			lr.close()
 		}
 
 		s.connMu.Lock()
@@ -1036,7 +1587,6 @@ func (s *Session) lingerCloseStream(c io.ReadWriteCloser, timeout time.Duration)
 	} else {
 		time.AfterFunc(timeout, func() { _ = c.Close() })
 	}
-	// If streamReadLoop already exited (not holding readerMu), close immediately.
 	if s.readerMu.TryLock() {
 		s.readerMu.Unlock()
 		_ = c.Close()
@@ -1105,12 +1655,12 @@ func genSessID() uint64 {
 	}
 }
 
-func (s *Session) sendReset(chID uint32, offset uint64) {
+func (s *Session) sendReset(chID uint32) {
 	if s.isClosed() {
 		return
 	}
 	select {
-	case s.writer.ctrlQueue <- writeFrame{flag: FLG_RST, chID: chID, offset: offset}:
+	case s.writer.ctrlQueue <- writeFrame{flag: FLG_RST, chID: chID}:
 	default:
 	}
 }

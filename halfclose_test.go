@@ -2,7 +2,6 @@ package muxocket
 
 import (
 	"bytes"
-	"encoding/binary"
 	"io"
 	"net"
 	"sync"
@@ -101,11 +100,65 @@ type finDropConn struct {
 func (c *finDropConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.dropped && len(b) == FrameHeaderLen && b[12] == FLG_FIN && binary.BigEndian.Uint32(b[0:4]) == 0 {
-		c.dropped = true
-		return len(b), nil
+	if !c.dropped && len(b) > ShortHeaderBaseLen && isShortHeader(b[0]) {
+		pnOff := ShortHeaderBaseLen
+		if (b[0] & shortFlagHasLength) != 0 {
+			_, n, ok := readVarint(b[pnOff:])
+			if ok {
+				pnOff += n
+			}
+		}
+		pnLen := int(b[0]&shortFlagPNLenMask) + 1
+		if pnOff+pnLen < len(b) {
+			plain := b[pnOff+pnLen:]
+			// Check if packet contains any STREAM+FIN frame
+			if packetHasFinFrame(plain) {
+				c.dropped = true
+				return len(b), nil
+			}
+		}
 	}
 	return c.Conn.Write(b)
+}
+
+func packetHasFinFrame(plain []byte) bool {
+	pos := 0
+	for pos < len(plain) {
+		ft := plain[pos]
+		pos++
+		if ft == frameTypePadding {
+			continue
+		}
+		if ft >= frameTypeStreamBase && ft <= frameTypeStreamBase|frameStreamBitFin|frameStreamBitOff|frameStreamBitLen {
+			if (ft & frameStreamBitFin) != 0 {
+				return true
+			}
+			_, n, ok := readVarint(plain[pos:])
+			if !ok {
+				return false
+			}
+			pos += n
+			if (ft & frameStreamBitOff) != 0 {
+				_, n, ok = readVarint(plain[pos:])
+				if !ok {
+					return false
+				}
+				pos += n
+			}
+			if (ft & frameStreamBitLen) != 0 {
+				l, n, ok := readVarint(plain[pos:])
+				if !ok {
+					return false
+				}
+				pos += n + int(l)
+			} else {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return false
 }
 
 func TestReliable_LostFIN_IsRetransmitted(t *testing.T) {

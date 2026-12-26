@@ -162,17 +162,19 @@ func TestLeaks_ReliableChannelChurn(t *testing.T) {
 		t.Errorf("LEAK: Channels map lingering: s1=%d, s2=%d", ch1Count, ch2Count)
 	}
 
-	// 2. Check ARQ Set Leaks
-	s1.arqMu.Lock()
-	arq1 := len(s1.arqSet)
-	s1.arqMu.Unlock()
+	// 2. Check Loss Recovery Sent Queue Leaks
+	lr1 := s1.getRecovery()
+	lr1.mu.Lock()
+	arq1 := len(lr1.sent) - lr1.sentHead
+	lr1.mu.Unlock()
 
-	s2.arqMu.Lock()
-	arq2 := len(s2.arqSet)
-	s2.arqMu.Unlock()
+	lr2 := s2.getRecovery()
+	lr2.mu.Lock()
+	arq2 := len(lr2.sent) - lr2.sentHead
+	lr2.mu.Unlock()
 
 	if arq1 != 0 || arq2 != 0 {
-		t.Errorf("LEAK: arqSet lingering: s1=%d, s2=%d", arq1, arq2)
+		t.Errorf("LEAK: lossRecovery.sent lingering: s1=%d, s2=%d", arq1, arq2)
 	}
 
 	// 3. Check Goroutines Leaks

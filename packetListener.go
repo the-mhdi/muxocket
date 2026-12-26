@@ -75,8 +75,10 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 	} else {
 		cfg = DefaultConfig()
 	}
-	if maxData := uint32(MTU - FrameHeaderLen); cfg.MaxFrameDataSize == 0 || cfg.MaxFrameDataSize > maxData {
-		cfg.MaxFrameDataSize = maxData
+	if MTU > FrameHeaderLen {
+		if maxData := uint32(MTU - FrameHeaderLen); cfg.MaxFrameDataSize == 0 || cfg.MaxFrameDataSize > maxData {
+			cfg.MaxFrameDataSize = maxData
+		}
 	}
 
 	var udpConn *net.UDPConn
@@ -96,6 +98,18 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 		_ = ugConn.SetWriteBuffer(cfg.SystemPacketWriteBuffer)
 	}
 
+	maxSess := cfg.MaxSessions
+	if maxSess <= 0 {
+		maxSess = DefaultMaxSessions
+	}
+	retryThresh := cfg.RetryTriggerThreshold
+	if retryThresh <= 0 {
+		retryThresh = DefaultRetryTriggerThreshold
+	}
+	if retryThresh > maxSess/2 && maxSess >= 4 {
+		retryThresh = maxSess / 2
+	}
+
 	ln := &Listener{
 		pconn:                     packetConn,
 		udpConn:                   udpConn,
@@ -104,6 +118,8 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 		AllowConnectionResumption: true,
 		TransparentResumption:     true,
 		ConnectionResumeTimeout:   cfg.ConnectionResumeTimeout,
+		maxSessions:               maxSess,
+		retry:                     newRetryManager(cfg.StatelessRetry, retryThresh),
 		sessions:                  make(map[uint64]*activeSession),
 		peerConns:                 make(map[uint64]*packetSubConn),
 		acceptChan:                make(chan *Session, 64),
@@ -119,53 +135,105 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 }
 
 func isPacketHandshake(data []byte) bool {
-	if len(data) < 2+MinInitiatorHandshakeLen || len(data) > 2+MaxHandshakeLen {
+	if len(data) < longHeaderLen+MinInitiatorHandshakeLen || len(data) > longHeaderLen+MaxHandshakeLen {
 		return false
 	}
-	if int(binary.BigEndian.Uint16(data[0:2])) != len(data)-2 {
+	if data[0] != longPktHandshakeInit || data[1] != PROTOCOL_VERSION {
 		return false
 	}
-	payload := data[2:]
-	if payload[0] != PROTOCOL_VERSION {
-		return false
-	}
-	pubLen := int(payload[43])
-	if pubLen != ed25519.PublicKeySize || 44+pubLen+1 > len(payload) {
-		return false
-	}
-	sigLen := int(payload[44+pubLen])
-	return sigLen == ed25519.SignatureSize && 44+pubLen+1+sigLen == len(payload)
+	return int(binary.BigEndian.Uint16(data[2:4])) == len(data)-longHeaderLen
 }
 
-func (ln *Listener) swapPacketSubConn(sid uint64, sub *packetSubConn) (prev *packetSubConn, ok bool) {
-	ln.peerMu.Lock()
-	if ln.closed.Load() {
-		ln.peerMu.Unlock()
+func (ln *Listener) writeRawPacket(b []byte, raddr net.Addr, uap netip.AddrPort) error {
+	if ln.pconn == nil {
+		return nil
+	}
+	var err error
+	if ln.udpConn != nil && uap.IsValid() {
+		_, err = ln.udpConn.WriteToUDPAddrPort(b, uap)
+	} else {
+		_, err = ln.pconn.WriteTo(b, raddr)
+	}
+	if err != nil && isTransientDatagramErr(err) {
+		return nil
+	}
+	return err
+}
+
+func (ln *Listener) swapActiveSessionSubConn(as *activeSession, newSub *packetSubConn) (prev *packetSubConn, ok bool) {
+	ln.mu.RLock()
+	if ln.closed.Load() || as.forgotten {
+		ln.mu.RUnlock()
 		return nil, false
 	}
-	prev = ln.peerConns[sid]
-	ln.peerConns[sid] = sub
+	ln.peerMu.Lock()
+	prev = as.subConn
+	as.subConn = newSub
+	for _, sid := range as.sids {
+		ln.peerConns[sid] = newSub
+	}
 	ln.peerMu.Unlock()
+	ln.mu.RUnlock()
 	return prev, true
 }
 
-func (ln *Listener) restorePacketSubConn(sid uint64, failed, prev *packetSubConn) {
+func (ln *Listener) restoreActiveSessionSubConn(as *activeSession, failed, prev *packetSubConn) {
+	ln.mu.RLock()
 	ln.peerMu.Lock()
-	if ln.peerConns[sid] == failed {
-		if prev != nil && !prev.closed.Load() {
-			ln.peerConns[sid] = prev
-		} else {
-			delete(ln.peerConns, sid)
+	if as.subConn == failed {
+		as.subConn = prev
+		for _, sid := range as.sids {
+			if ln.peerConns[sid] == failed {
+				if prev != nil && !prev.closed.Load() {
+					ln.peerConns[sid] = prev
+				} else {
+					delete(ln.peerConns, sid)
+				}
+			}
 		}
 	}
 	ln.peerMu.Unlock()
+	ln.mu.RUnlock()
 }
 
 func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAddrPort netip.AddrPort) {
 	if ln.closed.Load() {
 		return
 	}
-	parsedMsg, activeSess, isResumption, err := ln.verifyHandshakePayload(payload)
+
+	// Step 1: Parse header syntax ONLY (zero asymmetric crypto before stateless DoS checks).
+	parsedMsg, err := parseInitiatorHandshakeMessage(payload)
+	if err != nil {
+		return
+	}
+
+	// Step 2: Stateless DoS & MaxSessions gate for fresh (non-resumption) sessions.
+	if parsedMsg.SessionID == 0 {
+		if ln.isAtMaxSessions() {
+			return
+		}
+		if ln.retry != nil {
+			needChallenge := ln.retry.shouldChallenge(ln.activeSessionCount(), len(ln.acceptChan), cap(ln.acceptChan))
+			if needChallenge {
+				if len(parsedMsg.RetryToken) == 0 {
+					tok := ln.retry.issueToken(raddr, udpAddrPort)
+					retryPkt := buildRetryPacket(parsedMsg.Random[:8], &tok)
+					_ = ln.writeRawPacket(retryPkt[:], raddr, udpAddrPort)
+					return
+				}
+				if !ln.retry.verifyToken(parsedMsg.RetryToken, raddr, udpAddrPort) {
+					return
+				}
+			} else if len(parsedMsg.RetryToken) > 0 {
+				if !ln.retry.verifyToken(parsedMsg.RetryToken, raddr, udpAddrPort) {
+					return
+				}
+			}
+		}
+	}
+
+	// Step 3: Cryptographic Ed25519 signature + peer verification.
+	parsedMsg, activeSess, isResumption, err := ln.verifyParsedInitiator(parsedMsg, payload)
 	if err != nil {
 		return
 	}
@@ -181,30 +249,69 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 			return
 		}
 
-		res, err := ln.buildResponderHandshake(activeSess.id, parsedMsg.Nonce, activeSess.responderPrivateKey[:], payload)
+		ephPriv, err := generateEphemeralX25519()
 		if err != nil {
 			return
 		}
-		newSub := newSessionPacketSubConn(ln, activeSess.id, raddr, udpAddrPort)
-		prevSub, ok := ln.swapPacketSubConn(activeSess.id, newSub)
+		suite := activeSess.session.CipherSuite()
+		if suite == CipherAuto {
+			suite = CipherAES128GCM
+		}
+		res, err := ln.buildResponderHandshake(
+			parsedMsg.SessionID,
+			parsedMsg.Nonce,
+			suite,
+			ephPriv.PublicKey().Bytes(),
+			activeSess.responderPrivateKey[:],
+			payload,
+		)
+		if err != nil {
+			return
+		}
+
+		newSub := newSessionPacketSubConn(ln, parsedMsg.SessionID, raddr, udpAddrPort)
+		prevSub, ok := ln.swapActiveSessionSubConn(activeSess, newSub)
 		if !ok {
 			_ = newSub.Close()
 			return
 		}
 		if _, err := newSub.Write(res); err != nil {
-			ln.restorePacketSubConn(activeSess.id, newSub, prevSub)
+			ln.restoreActiveSessionSubConn(activeSess, newSub, prevSub)
 			_ = newSub.Close()
 			return
 		}
+
+		keysHash := computeKeysTranscript(payload, res[longHeaderLen:longHeaderLen+responderSignedFieldsLen])
+		if err := activeSess.session.crypto.rekeyOnResumption(ephPriv, parsedMsg.EphemeralX25519Pub[:], keysHash[:], parsedMsg.Nonce, false); err != nil {
+			ln.restoreActiveSessionSubConn(activeSess, newSub, prevSub)
+			_ = newSub.Close()
+			return
+		}
+
+		activeSess.session.onPeerUsedSessionID(parsedMsg.SessionID)
 		activeSess.nonce.Store(uint32(parsedMsg.Nonce))
 		ln.resumeSession(activeSess, newSub)
+
 		if ln.TransparentResumption {
 			return
 		}
+		timer := time.NewTimer(ln.handshakeTimeout)
+		defer timer.Stop()
 		select {
 		case <-ln.die:
 		case ln.acceptChan <- activeSess.session:
+		case <-timer.C:
 		}
+		return
+	}
+
+	// Fresh session: negotiate cipher suite, derive PFS keys, send PKT_HANDSHAKE_RESP before 1-RTT frames.
+	localPref := CipherAuto
+	if ln.sessionConfig != nil {
+		localPref = ln.sessionConfig.CipherSuite
+	}
+	suite, err := selectCipherSuite(localPref, parsedMsg.CipherMask, parsedMsg.PreferredCipher)
+	if err != nil {
 		return
 	}
 
@@ -213,26 +320,45 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 	if err != nil {
 		return
 	}
-	auth, err := deriveSessionAuth(priv, parsedMsg.PublicKey, sid, false)
+	ephPriv, err := generateEphemeralX25519()
 	if err != nil {
 		return
 	}
-	res, err := ln.buildResponderHandshake(sid, 0, priv, payload)
+
+	res, err := ln.buildResponderHandshake(sid, 0, suite, ephPriv.PublicKey().Bytes(), priv, payload)
+	if err != nil {
+		return
+	}
+
+	keysHash := computeKeysTranscript(payload, res[longHeaderLen:longHeaderLen+responderSignedFieldsLen])
+	pc, err := newPacketCrypto(suite, ephPriv, parsedMsg.EphemeralX25519Pub[:], keysHash[:], false)
 	if err != nil {
 		return
 	}
 
 	sub := newSessionPacketSubConn(ln, sid, raddr, udpAddrPort)
-	if _, ok := ln.swapPacketSubConn(sid, sub); !ok {
+
+	// Register peerConns[sid] BEFORE sending PKT_HANDSHAKE_RESP so any immediate client 1-RTT packet
+	// is queued cleanly, and send PKT_HANDSHAKE_RESP BEFORE newSession spawns writers (NEW_SESSION_ID).
+	ln.peerMu.Lock()
+	if ln.closed.Load() {
+		ln.peerMu.Unlock()
+		_ = sub.Close()
+		return
+	}
+	ln.peerConns[sid] = sub
+	ln.peerMu.Unlock()
+
+	if _, err := sub.Write(res); err != nil {
 		_ = sub.Close()
 		return
 	}
 
-	s := newSession(sub, ln.effectiveSessionConfig(), sid, auth)
-	activeSess = ln.newActiveSession(sid, s, parsedMsg.PublicKey, priv)
-
-	if _, err := sub.Write(res); err != nil {
+	s := newSession(sub, ln.effectiveSessionConfig(), sid, pc, true)
+	_, ok := ln.registerNewActiveSession(sid, s, parsedMsg.PublicKey, priv, sub)
+	if !ok {
 		_ = s.Close()
+		_ = sub.Close()
 		return
 	}
 	if ln.closed.Load() {
@@ -240,14 +366,18 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 		return
 	}
 
+	timer := time.NewTimer(ln.handshakeTimeout)
+	defer timer.Stop()
 	select {
 	case <-ln.die:
 		_ = s.Close()
 	case ln.acceptChan <- s:
+	case <-timer.C:
+		_ = s.Close()
 	}
 }
 
-// packetReadLoop reads incoming datagrams and routes frames strictly by SessionID (0-alloc fast path).
+// packetReadLoop reads incoming datagrams and routes Short-Header packets strictly by SessionID (0-alloc fast path).
 func (ln *Listener) packetReadLoop(MTU int) {
 	bufSize := MTU
 	if ln.udpConn == nil {
@@ -287,7 +417,6 @@ func (ln *Listener) packetReadLoop(MTU int) {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
-			// Permanent PacketConn error (e.g. closed externally): stop loop & unblock Accept().
 			ln.finishAccept(err)
 			return
 		}
@@ -307,7 +436,7 @@ func (ln *Listener) packetReadLoop(MTU int) {
 						<-ln.handshakeSem
 						_ = defaultAllocator.Put(p)
 					}()
-					ln.handlePacketHandshake((*p)[2:], ra, uap)
+					ln.handlePacketHandshake((*p)[longHeaderLen:], ra, uap)
 				}(pBuf, raddr, udpAddrPort)
 			default:
 				_ = defaultAllocator.Put(pBuf)
@@ -315,12 +444,12 @@ func (ln *Listener) packetReadLoop(MTU int) {
 			continue
 		}
 
-		if n < FrameHeaderLen {
+		if n < ShortHeaderBaseLen || !isShortHeader(data[0]) {
 			_ = defaultAllocator.Put(pBuf)
 			continue
 		}
 
-		sid := binary.BigEndian.Uint64(data[4:12])
+		sid := binary.BigEndian.Uint64(data[1:9])
 		if sid == 0 {
 			_ = defaultAllocator.Put(pBuf)
 			continue

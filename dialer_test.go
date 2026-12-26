@@ -301,9 +301,9 @@ func TestListener_PooledBuffer_KeyAliasing_Hijack(t *testing.T) {
 		_, _ = c.Write(pkt)
 		var resp []byte
 		go func() {
-			var l [2]byte
-			if _, err := io.ReadFull(c, l[:]); err == nil {
-				resp = make([]byte, binary.BigEndian.Uint16(l[:]))
+			var lh [longHeaderLen]byte
+			if _, err := io.ReadFull(c, lh[:]); err == nil {
+				resp = make([]byte, binary.BigEndian.Uint16(lh[2:4]))
 				_, _ = io.ReadFull(c, resp)
 			}
 		}()
@@ -477,7 +477,8 @@ func TestDialer_ReplayedServerResponse_Rejected(t *testing.T) {
 	_, oldPriv, _ := ed25519.GenerateKey(rand.Reader)
 	oldReq, _ := BuildInitiatorHandshake(0, 0, oldPriv)
 	_, serverPriv, _ := ed25519.GenerateKey(rand.Reader)
-	recorded, err := ln.buildResponderHandshake(0x123456789ABCDEF0, 0, serverPriv, oldReq[2:])
+	ephPriv, _ := generateEphemeralX25519()
+	recorded, err := ln.buildResponderHandshake(0x123456789ABCDEF0, 0, CipherAES128GCM, ephPriv.PublicKey().Bytes(), serverPriv, oldReq[longHeaderLen:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,13 +488,13 @@ func TestDialer_ReplayedServerResponse_Rejected(t *testing.T) {
 	defer cOK.Close()
 	defer sOK.Close()
 	go func() {
-		var l [2]byte
-		io.ReadFull(sOK, l[:])
-		io.ReadFull(sOK, make([]byte, binary.BigEndian.Uint16(l[:])))
+		var lh [longHeaderLen]byte
+		io.ReadFull(sOK, lh[:])
+		io.ReadFull(sOK, make([]byte, binary.BigEndian.Uint16(lh[2:4])))
 		sOK.Write(recorded)
 	}()
 	// Different request (new random) -> must fail even with the same key.
-	if _, err := initiatorExchange(cOK, time.Second, 0, 0, oldPriv); !errors.Is(err, ErrInvalidSignature) {
+	if _, _, _, err := initiatorExchange(cOK, time.Second, 0, 0, oldPriv, CipherAuto, nil); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("replayed response accepted for a new request, err=%v", err)
 	}
 }
@@ -514,7 +515,7 @@ func TestReliable_SharedARQTimer_NoGoroutinePerChannel(t *testing.T) {
 		t.Fatalf("opening 500 reliable channels added %d goroutines", d)
 	}
 
-	// Channels leave the ARQ set once everything is acknowledged.
+	// Sent packets leave lossRecovery once acknowledged.
 	c1, _ := s1.OpenChannel("arq")
 	c2, _ := s2.OpenChannel("arq")
 	if _, err := c1.Write([]byte("hello")); err != nil {
@@ -523,13 +524,14 @@ func TestReliable_SharedARQTimer_NoGoroutinePerChannel(t *testing.T) {
 	io.ReadFull(c2, make([]byte, 5))
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		s1.arqMu.Lock()
-		n := len(s1.arqSet)
-		s1.arqMu.Unlock()
+		lr := s1.getRecovery()
+		lr.mu.Lock()
+		n := len(lr.sent) - lr.sentHead
+		lr.mu.Unlock()
 		if n == 0 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("acknowledged channel was never removed from the ARQ set")
+	t.Fatal("acknowledged packet was never cleared from lossRecovery")
 }

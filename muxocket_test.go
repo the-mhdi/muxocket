@@ -3,7 +3,6 @@ package muxocket
 import (
 	"bytes"
 	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -919,12 +918,23 @@ func (l *lossyFrameConn) Write(b []byte) (int, error) {
 		b = b[toDrop:]
 	}
 
-	// Intercept the first ARQ FLG_DATA frame header
-	if !l.dropped.Load() && len(b) == FrameHeaderLen && b[12] == FLG_DATA {
-		dataLen := int(binary.BigEndian.Uint32(b[0:4]))
-		l.dropped.Store(true)
-		l.droppingLen = dataLen
-		return len(b), nil // Swallow header
+	// Intercept the first v3 packet carrying a STREAM DATA frame
+	if !l.dropped.Load() && len(b) > ShortHeaderBaseLen && isShortHeader(b[0]) {
+		pnOff := ShortHeaderBaseLen
+		if (b[0] & shortFlagHasLength) != 0 {
+			_, n, ok := readVarint(b[pnOff:])
+			if ok {
+				pnOff += n
+			}
+		}
+		pnLen := int(b[0]&shortFlagPNLenMask) + 1
+		if pnOff+pnLen < len(b) {
+			ft := b[pnOff+pnLen]
+			if ft >= frameTypeStreamBase && ft <= frameTypeStreamBase|frameStreamBitFin|frameStreamBitOff|frameStreamBitLen {
+				l.dropped.Store(true)
+				return len(b), nil // Drop entire packet once; RFC 9002 must retransmit
+			}
+		}
 	}
 
 	return l.Conn.Write(b)
@@ -1886,12 +1896,15 @@ func assertNoInternalSessionLeaks(t *testing.T, s *Session) {
 	activeCh := len(s.channels)
 	s.channelsMu.RUnlock()
 
-	s.arqMu.Lock()
-	activeARQ := len(s.arqSet)
-	s.arqMu.Unlock()
+	activeARQ := 0
+	if lr := s.getRecovery(); lr != nil {
+		lr.mu.Lock()
+		activeARQ = len(lr.sent) - lr.sentHead
+		lr.mu.Unlock()
+	}
 
 	if activeCh != 0 || activeARQ != 0 {
-		t.Fatalf("Session internal leak: activeChannels=%d arqSet=%d",
+		t.Fatalf("Session internal leak: activeChannels=%d recoverySent=%d",
 			activeCh, activeARQ)
 	}
 }
@@ -1903,7 +1916,7 @@ func assertChannelClean(t *testing.T, ch *Channel) {
 
 	ch.unackedMu.Lock()
 	unackedLen := len(ch.unacked)
-	inARQ := ch.inARQ
+	unackedCount := ch.unackedCount
 	ch.unackedMu.Unlock()
 
 	ch.reorderMu.Lock()
@@ -1912,9 +1925,9 @@ func assertChannelClean(t *testing.T, ch *Channel) {
 
 	ringLen := ch.ring.Length()
 
-	if unackedLen != 0 || inARQ || reorderLen != 0 || ringLen != 0 {
-		t.Fatalf("Channel %s leak: unacked=%d inARQ=%v reorderMap=%d ringLen=%d",
-			ch.Label(), unackedLen, inARQ, reorderLen, ringLen)
+	if unackedLen != 0 || unackedCount != 0 || reorderLen != 0 || ringLen != 0 {
+		t.Fatalf("Channel %s leak: unacked=%d unackedCount=%d reorderMap=%d ringLen=%d",
+			ch.Label(), unackedLen, unackedCount, reorderLen, ringLen)
 	}
 }
 

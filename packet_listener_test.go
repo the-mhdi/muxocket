@@ -372,24 +372,18 @@ func TestPacketListener_OutOfOrder_Assembly(t *testing.T) {
 
 	ch, _ := sess.OpenChannel("order")
 
-	// Synthesize two v2 DATA frames manually (25-byte header):
-	// Frame 1: Offset 0..4 ("AAAA")
-	f1 := make([]byte, FrameHeaderLen+4)
-	binary.BigEndian.PutUint32(f1[0:4], 4)     // length: 4
-	binary.BigEndian.PutUint64(f1[4:12], 0)    // sessionID: 0 (raw NewSession)
-	f1[12] = FLG_DATA                          // flag
-	binary.BigEndian.PutUint32(f1[13:17], ch.id)
-	binary.BigEndian.PutUint64(f1[17:25], 0)   // offset: 0
-	copy(f1[FrameHeaderLen:], "AAAA")
-
-	// Frame 2: Offset 4..8 ("BBBB")
-	f2 := make([]byte, FrameHeaderLen+4)
-	binary.BigEndian.PutUint32(f2[0:4], 4)     // length: 4
-	binary.BigEndian.PutUint64(f2[4:12], 0)    // sessionID: 0 (raw NewSession)
-	f2[12] = FLG_DATA                          // flag
-	binary.BigEndian.PutUint32(f2[13:17], ch.id)
-	binary.BigEndian.PutUint64(f2[17:25], 4)   // offset: 4
-	copy(f2[FrameHeaderLen:], "BBBB")
+	// Synthesize two v3 unencrypted Short-Header packets manually (for raw NewSession):
+	makeRawPkt := func(pn uint8, off uint64, payload string) []byte {
+		var buf []byte
+		buf = append(buf, shortFlagBase) // Short Header, HasLength=0, pnLen=1
+		var sid [8]byte
+		buf = append(buf, sid[:]...)
+		buf = append(buf, pn)
+		buf = appendStreamFrame(buf, ch.id, off, []byte(payload), false, true)
+		return buf
+	}
+	f1 := makeRawPkt(0, 0, "AAAA")
+	f2 := makeRawPkt(1, 4, "BBBB")
 
 	// Feed Frame 2 FIRST (out of order), then Frame 1
 	p2 := defaultAllocator.Get(len(f2))
@@ -536,13 +530,12 @@ func TestPacketListener_SessionID_SameIPMultiplexing_And_SpoofResistance(t *test
 	}
 	defer ln.Close()
 
-	// Inject 50 stray packets with unknown SessionIDs from the peer IP:
+	// Inject 50 stray v3 Short-Header packets with unknown SessionIDs from the peer IP:
 	// must NOT allocate any packetSubConn entries.
 	for i := uint64(1); i <= 50; i++ {
-		pkt := make([]byte, FrameHeaderLen+4)
-		binary.BigEndian.PutUint32(pkt[0:4], 4)
-		binary.BigEndian.PutUint64(pkt[4:12], 0xDEAD0000+i)
-		pkt[12] = FLG_DATA
+		pkt := make([]byte, ShortHeaderBaseLen+20)
+		pkt[0] = shortFlagBase
+		binary.BigEndian.PutUint64(pkt[1:9], 0xDEAD0000+i)
 		_, _ = cliPconn.WriteTo(pkt, srvPconn.LocalAddr())
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -572,21 +565,29 @@ func TestPacketListener_SessionID_SameIPMultiplexing_And_SpoofResistance(t *test
 				return
 			}
 			pkt := append([]byte(nil), buf[:n]...)
-			// Responder handshake starts with uint16(ResponderPayloadLen) = 127
-			if n == 2+ResponderPayloadLen && int(binary.BigEndian.Uint16(pkt[0:2])) == ResponderPayloadLen && pkt[2] == PROTOCOL_VERSION {
-				sid := binary.BigEndian.Uint64(pkt[3:11])
-				if hc := pendingHandshake.Load(); hc != nil {
-					routeMu.Lock()
-					routes[sid] = hc
-					routeMu.Unlock()
-					hc.in <- pkt
+			// Long Header: Retry or Responder Handshake
+			if n >= longHeaderLen && isLongHeader(pkt[0]) && pkt[1] == PROTOCOL_VERSION {
+				if pkt[0] == longPktHandshakeResp && n == longHeaderLen+ResponderPayloadLen {
+					sid := binary.BigEndian.Uint64(pkt[longHeaderLen : longHeaderLen+8])
+					if hc := pendingHandshake.Load(); hc != nil {
+						routeMu.Lock()
+						routes[sid] = hc
+						routeMu.Unlock()
+						hc.in <- pkt
+					}
+					continue
 				}
+				if pkt[0] == longPktRetry {
+					if hc := pendingHandshake.Load(); hc != nil {
+						hc.in <- pkt
+					}
+					continue
+				}
+			}
+			if n < ShortHeaderBaseLen || !isShortHeader(pkt[0]) {
 				continue
 			}
-			if n < FrameHeaderLen {
-				continue
-			}
-			sid := binary.BigEndian.Uint64(pkt[4:12])
+			sid := binary.BigEndian.Uint64(pkt[1:9])
 			routeMu.RLock()
 			dst := routes[sid]
 			routeMu.RUnlock()

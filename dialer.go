@@ -2,8 +2,10 @@ package muxocket
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -49,7 +51,6 @@ type dialer struct {
 	PrivateKey         ed25519.PrivateKey
 	redial             func() (net.Conn, error)
 	timeout            time.Duration
-	sessionID          uint64
 	mu                 sync.Mutex
 	nonce              atomic.Uint32
 	responderPublicKey [ed25519.PublicKeySize]byte
@@ -105,7 +106,7 @@ func (d *Dialer) dial(conn net.Conn, priv ed25519.PrivateKey) (*Session, *respon
 	tconn := wrapTransport(conn)
 	timeout := d.timeout()
 
-	resp, err := initiatorExchange(tconn, timeout, 0, 0, priv)
+	resp, ephPriv, keysHash, err := initiatorExchange(tconn, timeout, 0, 0, priv, cfg.CipherSuite, cfg.VerifyPeerKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -121,27 +122,25 @@ func (d *Dialer) dial(conn net.Conn, priv ed25519.PrivateKey) (*Session, *respon
 		dc.setMaxOut(int(sessCfg.MaxFrameDataSize) + FrameHeaderLen)
 	}
 
-	auth, err := deriveSessionAuth(priv, resp.PublicKey, resp.SessionID, true)
+	pc, err := newPacketCrypto(resp.ChosenCipher, ephPriv, resp.EphemeralX25519Pub[:], keysHash[:], true)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	st := &dialer{
 		PrivateKey: priv,
-		sessionID:  resp.SessionID,
 		timeout:    timeout,
 		redial:     d.Redial,
 	}
 	copy(st.responderPublicKey[:], resp.PublicKey)
 
-	sess := newSession(tconn, sessCfg, resp.SessionID, auth)
+	sess := newSession(tconn, sessCfg, resp.SessionID, pc, false)
 	st.session = sess
 	sess.dialer.Store(st)
 	return sess, resp, nil
 }
 
-// clientHandshake is the low-level initiator handshake (kept for tests and
-// internal callers).
+// clientHandshake is the low-level initiator handshake (kept for tests and internal callers).
 func clientHandshake(conn net.Conn, cfg *Config, priv ed25519.PrivateKey) (*Session, *responderHandshakeMessage, error) {
 	d := Dialer{Config: cfg}
 	return d.dial(conn, priv)
@@ -150,7 +149,7 @@ func clientHandshake(conn net.Conn, cfg *Config, priv ed25519.PrivateKey) (*Sess
 // negotiatedConfig applies the listener-advertised parameters to a copy of
 // the local config, validating them first.
 func negotiatedConfig(local *Config, resp *responderHandshakeMessage) (*Config, error) {
-	if resp.MaxFrameDataLen == 0 || resp.MaxFrameDataLen > MaxAllocSize {
+	if resp.MaxFrameDataLen == 0 || resp.MaxFrameDataLen > MaxAllocSize-64 {
 		return nil, fmt.Errorf("%w: max frame data size %d", ErrInvalidHandshake, resp.MaxFrameDataLen)
 	}
 	if resp.InitialStreamWindow == 0 || resp.InitialStreamWindow > math.MaxInt32 ||
@@ -164,73 +163,123 @@ func negotiatedConfig(local *Config, resp *responderHandshakeMessage) (*Config, 
 	sessCfg.MaxFrameDataSize = resp.MaxFrameDataLen
 	sessCfg.Reliability = resp.Reliability
 	sessCfg.AllowConnectionResumption = local.AllowConnectionResumption && resp.AllowConnectionResumption
+	sessCfg.CipherSuite = resp.ChosenCipher
 	return &sessCfg, nil
 }
 
-// initiatorExchange sends one initiator handshake and reads/validates the
-// responder's reply. It does not create a session.
-func initiatorExchange(conn net.Conn, timeout time.Duration, sid uint64, nonce uint16, priv ed25519.PrivateKey) (*responderHandshakeMessage, error) {
+// initiatorExchange performs the v3 initiator handshake (transparently handling
+// at most one stateless PKT_RETRY cookie round-trip) and validates the responder reply.
+func initiatorExchange(
+	conn net.Conn,
+	timeout time.Duration,
+	sid uint64,
+	nonce uint16,
+	priv ed25519.PrivateKey,
+	cipherPref CipherSuite,
+	verifyPeer func(ed25519.PublicKey) error,
+) (*responderHandshakeMessage, *ecdh.PrivateKey, [32]byte, error) {
 	if timeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(timeout))
 		defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	}
 
-	req, err := BuildInitiatorHandshake(sid, nonce, priv)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := conn.Write(req); err != nil {
-		return nil, err
-	}
-
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		return nil, err
-	}
-
-	respLen := binary.BigEndian.Uint16(lenBuf[:])
-	if respLen < ResponderPayloadLen || respLen > MaxHandshakeLen {
-		return nil, fmt.Errorf("invalid responder handshake length: %d", respLen)
-	}
-
+	var retryToken []byte
 	pbuf := handshakeBuffer.Get().(*[]byte)
 	defer handshakeBuffer.Put(pbuf)
-	respBuf := (*pbuf)[:respLen]
-	if _, err := io.ReadFull(conn, respBuf); err != nil {
-		return nil, err
+
+	for attempt := 0; attempt < 2; attempt++ {
+		ephPriv, err := generateEphemeralX25519()
+		if err != nil {
+			return nil, nil, [32]byte{}, err
+		}
+
+		req, sentRandom, err := buildInitiatorHandshakeFull(sid, nonce, priv, ephPriv.PublicKey().Bytes(), cipherPref, retryToken)
+		if err != nil {
+			return nil, nil, [32]byte{}, err
+		}
+		if _, err := conn.Write(req); err != nil {
+			return nil, nil, [32]byte{}, err
+		}
+
+		var lh [longHeaderLen]byte
+		if _, err := io.ReadFull(conn, lh[:]); err != nil {
+			return nil, nil, [32]byte{}, err
+		}
+		if lh[1] != PROTOCOL_VERSION {
+			return nil, nil, [32]byte{}, ErrProtocolVersionMismatch
+		}
+		respLen := binary.BigEndian.Uint16(lh[2:4])
+		if respLen == 0 || respLen > MaxHandshakeLen {
+			return nil, nil, [32]byte{}, fmt.Errorf("invalid responder handshake length: %d", respLen)
+		}
+
+		respBuf := (*pbuf)[:respLen]
+		if _, err := io.ReadFull(conn, respBuf); err != nil {
+			return nil, nil, [32]byte{}, err
+		}
+
+		// Handle stateless DoS Retry challenge transparently (max 1 Retry per exchange).
+		if lh[0] == longPktRetry {
+			if attempt > 0 {
+				return nil, nil, [32]byte{}, ErrMalformedHandshake
+			}
+			echoRnd, tok, ok := parseRetryPacket(respBuf)
+			if !ok || !bytes.Equal(echoRnd[:], sentRandom[:8]) {
+				return nil, nil, [32]byte{}, ErrMalformedHandshake
+			}
+			retryToken = make([]byte, len(tok))
+			copy(retryToken, tok)
+			continue
+		}
+
+		if lh[0] != longPktHandshakeResp {
+			return nil, nil, [32]byte{}, ErrMalformedHandshake
+		}
+		if respLen != ResponderPayloadLen {
+			return nil, nil, [32]byte{}, fmt.Errorf("invalid responder handshake length: %d", respLen)
+		}
+
+		resp, err := parseResponderHandshakeMessage(respBuf)
+		if err != nil {
+			return nil, nil, [32]byte{}, err
+		}
+
+		if resp.SessionID == 0 {
+			return nil, nil, [32]byte{}, ErrInvalidHandshake
+		}
+		if resp.ChosenCipher != CipherAES128GCM && resp.ChosenCipher != CipherChaCha20Poly1305 {
+			return nil, nil, [32]byte{}, ErrCipherNegotiationFailed
+		}
+		if cipherPref != CipherAuto && resp.ChosenCipher != cipherPref {
+			return nil, nil, [32]byte{}, ErrCipherNegotiationFailed
+		}
+
+		signedPortion := respBuf[:responderSignedFieldsLen]
+		var signBuf [responderSignedFieldsLen + sha256.Size]byte
+		if !ed25519.Verify(resp.PublicKey, responderSignedMessage(signBuf[:0], signedPortion, req[longHeaderLen:]), resp.Signature) {
+			return nil, nil, [32]byte{}, ErrInvalidSignature
+		}
+		if verifyPeer != nil {
+			if err := verifyPeer(ed25519.PublicKey(resp.PublicKey)); err != nil {
+				return nil, nil, [32]byte{}, err
+			}
+		}
+		if nonce != 0 && resp.Nonce != nonce {
+			return nil, nil, [32]byte{}, ErrInvalidNonce
+		}
+		if sid != 0 && resp.SessionID != sid {
+			return nil, nil, [32]byte{}, ErrSessionIDMismatch
+		}
+
+		keysHash := computeKeysTranscript(req[longHeaderLen:], signedPortion)
+		pubCopy := make([]byte, ed25519.PublicKeySize)
+		copy(pubCopy, resp.PublicKey)
+		resp.PublicKey = pubCopy
+		resp.Signature = nil
+		return resp, ephPriv, keysHash, nil
 	}
 
-	resp, err := parseResponderHandshakeMessage(respBuf)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.ProtocolVersion != PROTOCOL_VERSION {
-		return nil, ErrProtocolVersionMismatch
-	}
-	if resp.SessionID == 0 {
-		return nil, ErrInvalidHandshake
-	}
-	if len(resp.PublicKey) != ed25519.PublicKeySize || len(resp.Signature) != ed25519.SignatureSize {
-		return nil, ErrMalformedHandshake
-	}
-
-	signedPortion := respBuf[:30+int(resp.publicKeyLen)]
-	var signBuf [94]byte
-	if !ed25519.Verify(resp.PublicKey, responderSignedMessage(signBuf[:0], signedPortion, req[2:]), resp.Signature) {
-		return nil, ErrInvalidSignature
-	}
-	if nonce != 0 && resp.Nonce != nonce {
-		return nil, ErrInvalidNonce
-	}
-	if sid != 0 && resp.SessionID != sid {
-		return nil, ErrSessionIDMismatch
-	}
-	pubCopy := make([]byte, ed25519.PublicKeySize)
-	copy(pubCopy, resp.PublicKey)
-	resp.PublicKey = pubCopy
-	resp.Signature = nil
-	return resp, nil
+	return nil, nil, [32]byte{}, ErrMalformedHandshake
 }
 
 func (d *dialer) resume(conn net.Conn) error {
@@ -250,8 +299,19 @@ func (d *dialer) resume(conn net.Conn) error {
 		return ErrNonceExhausted
 	}
 
+	// Rotate to an uncorrelated spare Session ID on resumption/migration if available.
+	resumeSID, hasSpare := s.peekNextSessionIDForResume()
+
 	tconn := wrapTransport(conn)
-	resp, err := initiatorExchange(tconn, d.timeout, d.sessionID, uint16(next), d.PrivateKey)
+	resp, ephPriv, keysHash, err := initiatorExchange(
+		tconn,
+		d.timeout,
+		resumeSID,
+		uint16(next),
+		d.PrivateKey,
+		s.CipherSuite(),
+		s.config.VerifyPeerKey,
+	)
 	if err != nil {
 		return err
 	}
@@ -265,7 +325,21 @@ func (d *dialer) resume(conn net.Conn) error {
 		return ErrSessionClosed
 	}
 
+	// Install fresh ephemeral X25519 PFS keys for the resumed transport.
+	if err := s.crypto.rekeyOnResumption(ephPriv, resp.EphemeralX25519Pub[:], keysHash[:], uint16(next), true); err != nil {
+		return err
+	}
+
+	var retireSeq uint64
+	var rotated bool
+	if hasSpare {
+		retireSeq, rotated = s.commitResumedSessionID(resumeSID)
+	}
+
 	s.resumeWithConnection(tconn)
+	if rotated {
+		s.writeControlFrameNonBlocking(writeFrame{flag: FLG_RETIRE_SID, seq: retireSeq})
+	}
 	return nil
 }
 
@@ -303,9 +377,6 @@ func (d *dialer) autoResume() {
 // DATAGRAM TRANSPORT ADAPTER (client side)
 // ============================================================================
 
-// datagramConn wraps a connected packet conn (UDP, raw IP, unixgram) so the
-// handshake can use io.ReadFull and the established Session uses zero-copy
-// ReadPacket() with strict datagram boundaries.
 type datagramConn struct {
 	net.Conn
 	readMu  sync.Mutex

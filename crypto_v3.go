@@ -1,0 +1,763 @@
+package muxocket
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"math/bits"
+	"sync"
+	"sync/atomic"
+
+	"golang.org/x/crypto/chacha20poly1305"
+)
+
+// CipherSuite selects the AEAD and Header Protection algorithm for Protocol v3.
+type CipherSuite uint8
+
+const (
+	// CipherAuto lets the listener pick the cipher suite (prefers AES-128-GCM if mutually supported).
+	CipherAuto CipherSuite = 0
+	// CipherAES128GCM uses AES-128-GCM AEAD + AES-128-ECB Header Protection (RFC 9001).
+	CipherAES128GCM CipherSuite = 1
+	// CipherChaCha20Poly1305 uses ChaCha20-Poly1305 AEAD + ChaCha20 Header Protection (RFC 9001).
+	CipherChaCha20Poly1305 CipherSuite = 2
+)
+
+const (
+	cipherMaskAES128GCM        uint8 = 1 << 0
+	cipherMaskChaCha20Poly1305 uint8 = 1 << 1
+	cipherMaskAll              uint8 = cipherMaskAES128GCM | cipherMaskChaCha20Poly1305
+
+	AEADTagSize    = 16
+	hpSampleLen    = 16
+	hpSampleOffset = 4 // RFC 9001 Section 5.4.2: sample starts 4 bytes after start of PN field
+
+	// Default automatic key-update interval (well below RFC 9001 Section 6.6 2^23 AES-GCM limit).
+	defaultKeyUpdatePackets uint64 = 1 << 22
+)
+
+var (
+	ErrCipherNegotiationFailed = errors.New("no mutually supported cipher suite")
+	ErrDecryptFailed           = errors.New("packet authentication failed")
+	ErrReplayPacket            = errors.New("replayed or stale packet number")
+)
+
+func (c CipherSuite) String() string {
+	switch c {
+	case CipherAES128GCM:
+		return "AES-128-GCM"
+	case CipherChaCha20Poly1305:
+		return "ChaCha20-Poly1305"
+	default:
+		return "Auto"
+	}
+}
+
+func (c CipherSuite) maskBit() uint8 {
+	switch c {
+	case CipherAES128GCM:
+		return cipherMaskAES128GCM
+	case CipherChaCha20Poly1305:
+		return cipherMaskChaCha20Poly1305
+	default:
+		return cipherMaskAll
+	}
+}
+
+func selectCipherSuite(localPref CipherSuite, peerMask uint8, peerPref CipherSuite) (CipherSuite, error) {
+	if localPref == CipherAES128GCM {
+		if peerMask&cipherMaskAES128GCM != 0 {
+			return CipherAES128GCM, nil
+		}
+		return 0, ErrCipherNegotiationFailed
+	}
+	if localPref == CipherChaCha20Poly1305 {
+		if peerMask&cipherMaskChaCha20Poly1305 != 0 {
+			return CipherChaCha20Poly1305, nil
+		}
+		return 0, ErrCipherNegotiationFailed
+	}
+	// CipherAuto: honor peer's explicit preference if valid, otherwise default to AES-128-GCM.
+	if peerPref == CipherChaCha20Poly1305 && peerMask&cipherMaskChaCha20Poly1305 != 0 {
+		return CipherChaCha20Poly1305, nil
+	}
+	if peerMask&cipherMaskAES128GCM != 0 {
+		return CipherAES128GCM, nil
+	}
+	if peerMask&cipherMaskChaCha20Poly1305 != 0 {
+		return CipherChaCha20Poly1305, nil
+	}
+	return 0, ErrCipherNegotiationFailed
+}
+
+// generateEphemeralX25519 creates a fresh Curve25519 keypair for PFS handshakes.
+func generateEphemeralX25519() (*ecdh.PrivateKey, error) {
+	return ecdh.X25519().GenerateKey(rand.Reader)
+}
+
+// headerProtector computes the 5-byte RFC 9001 header protection mask with 0 allocations.
+type headerProtector struct {
+	suite    CipherSuite
+	aesBlock cipher.Block
+	aesBuf   [16]byte  // single-goroutine scratch avoids interface escape on Encrypt
+	chachaK  [8]uint32 // pre-decoded little-endian 32-byte ChaCha20 HP key
+}
+
+func newHeaderProtector(suite CipherSuite, hpKey []byte) (headerProtector, error) {
+	hp := headerProtector{suite: suite}
+	switch suite {
+	case CipherAES128GCM:
+		blk, err := aes.NewCipher(hpKey[:16])
+		if err != nil {
+			return hp, err
+		}
+		hp.aesBlock = blk
+	case CipherChaCha20Poly1305:
+		for i := 0; i < 8; i++ {
+			hp.chachaK[i] = binary.LittleEndian.Uint32(hpKey[i*4 : i*4+4])
+		}
+	default:
+		return hp, ErrCipherNegotiationFailed
+	}
+	return hp, nil
+}
+
+// mask computes the 5-byte RFC 9001 HP mask from a 16-byte ciphertext sample (0 allocs).
+func (hp *headerProtector) mask(sample []byte) [5]byte {
+	var out [5]byte
+	if hp.suite == CipherAES128GCM {
+		hp.aesBlock.Encrypt(hp.aesBuf[:], sample[:16])
+		copy(out[:], hp.aesBuf[:5])
+		return out
+	}
+	// RFC 9001 Section 5.4.4: ChaCha20 block with counter = LE32(sample[0:4]), nonce = sample[4:16].
+	return chacha20HPMask(&hp.chachaK, sample[:16])
+}
+
+// chacha20HPMask computes the first 5 bytes of RFC 8439 ChaCha20 block(key, counter, nonce)
+// with zero heap allocations.
+func chacha20HPMask(k *[8]uint32, sample []byte) [5]byte {
+	c0 := uint32(0x61707865)
+	c1 := uint32(0x3320646e)
+	c2 := uint32(0x79622d32)
+	c3 := uint32(0x6b206574)
+
+	k0, k1, k2, k3 := k[0], k[1], k[2], k[3]
+	k4, k5, k6, k7 := k[4], k[5], k[6], k[7]
+
+	ctr := binary.LittleEndian.Uint32(sample[0:4])
+	n0 := binary.LittleEndian.Uint32(sample[4:8])
+	n1 := binary.LittleEndian.Uint32(sample[8:12])
+	n2 := binary.LittleEndian.Uint32(sample[12:16])
+
+	x0, x1, x2, x3 := c0, c1, c2, c3
+	x4, x5, x6, x7 := k0, k1, k2, k3
+	x8, x9, x10, x11 := k4, k5, k6, k7
+	x12, x13, x14, x15 := ctr, n0, n1, n2
+
+	for i := 0; i < 10; i++ {
+		// Column rounds
+		x0 += x4
+		x12 = bits.RotateLeft32(x12^x0, 16)
+		x8 += x12
+		x4 = bits.RotateLeft32(x4^x8, 12)
+		x0 += x4
+		x12 = bits.RotateLeft32(x12^x0, 8)
+		x8 += x12
+		x4 = bits.RotateLeft32(x4^x8, 7)
+
+		x1 += x5
+		x13 = bits.RotateLeft32(x13^x1, 16)
+		x9 += x13
+		x5 = bits.RotateLeft32(x5^x9, 12)
+		x1 += x5
+		x13 = bits.RotateLeft32(x13^x1, 8)
+		x9 += x13
+		x5 = bits.RotateLeft32(x5^x9, 7)
+
+		x2 += x6
+		x14 = bits.RotateLeft32(x14^x2, 16)
+		x10 += x14
+		x6 = bits.RotateLeft32(x6^x10, 12)
+		x2 += x6
+		x14 = bits.RotateLeft32(x14^x2, 8)
+		x10 += x14
+		x6 = bits.RotateLeft32(x6^x10, 7)
+
+		x3 += x7
+		x15 = bits.RotateLeft32(x15^x3, 16)
+		x11 += x15
+		x7 = bits.RotateLeft32(x7^x11, 12)
+		x3 += x7
+		x15 = bits.RotateLeft32(x15^x3, 8)
+		x11 += x15
+		x7 = bits.RotateLeft32(x7^x11, 7)
+
+		// Diagonal rounds
+		x0 += x5
+		x15 = bits.RotateLeft32(x15^x0, 16)
+		x10 += x15
+		x5 = bits.RotateLeft32(x5^x10, 12)
+		x0 += x5
+		x15 = bits.RotateLeft32(x15^x0, 8)
+		x10 += x15
+		x5 = bits.RotateLeft32(x5^x10, 7)
+
+		x1 += x6
+		x12 = bits.RotateLeft32(x12^x1, 16)
+		x11 += x12
+		x6 = bits.RotateLeft32(x6^x11, 12)
+		x1 += x6
+		x12 = bits.RotateLeft32(x12^x1, 8)
+		x11 += x12
+		x6 = bits.RotateLeft32(x6^x11, 7)
+
+		x2 += x7
+		x13 = bits.RotateLeft32(x13^x2, 16)
+		x8 += x13
+		x7 = bits.RotateLeft32(x7^x8, 12)
+		x2 += x7
+		x13 = bits.RotateLeft32(x13^x2, 8)
+		x8 += x13
+		x7 = bits.RotateLeft32(x7^x8, 7)
+
+		x3 += x4
+		x14 = bits.RotateLeft32(x14^x3, 16)
+		x9 += x14
+		x4 = bits.RotateLeft32(x4^x9, 12)
+		x3 += x4
+		x14 = bits.RotateLeft32(x14^x3, 8)
+		x9 += x14
+		x4 = bits.RotateLeft32(x4^x9, 7)
+	}
+
+	w0 := x0 + c0
+	w1 := x1 + c1
+	var out [5]byte
+	binary.LittleEndian.PutUint32(out[0:4], w0)
+	out[4] = byte(w1)
+	return out
+}
+
+// aeadKeyGen holds one immutable directional AEAD key generation (RFC 9001 Key Phase).
+type aeadKeyGen struct {
+	aead   cipher.AEAD
+	iv     [12]byte
+	secret [32]byte
+	phase  bool
+	gen    uint64
+}
+
+func deriveAEADKeyGen(suite CipherSuite, secret []byte, phase bool, gen uint64) (*aeadKeyGen, error) {
+	keyLen := 16
+	if suite == CipherChaCha20Poly1305 {
+		keyLen = 32
+	}
+	key, err := hkdf.Expand(sha256.New, secret, "muxocket v3 key", keyLen)
+	if err != nil {
+		return nil, err
+	}
+	ivBytes, err := hkdf.Expand(sha256.New, secret, "muxocket v3 iv", 12)
+	if err != nil {
+		return nil, err
+	}
+
+	var aead cipher.AEAD
+	switch suite {
+	case CipherAES128GCM:
+		blk, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		aead, err = cipher.NewGCM(blk)
+		if err != nil {
+			return nil, err
+		}
+	case CipherChaCha20Poly1305:
+		aead, err = chacha20poly1305.New(key)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, ErrCipherNegotiationFailed
+	}
+
+	kg := &aeadKeyGen{
+		aead:  aead,
+		phase: phase,
+		gen:   gen,
+	}
+	copy(kg.iv[:], ivBytes)
+	copy(kg.secret[:], secret)
+	return kg, nil
+}
+
+func (kg *aeadKeyGen) nextKeyGen(suite CipherSuite) (*aeadKeyGen, error) {
+	nextSecret, err := hkdf.Expand(sha256.New, kg.secret[:], "muxocket v3 ku", 32)
+	if err != nil {
+		return nil, err
+	}
+	return deriveAEADKeyGen(suite, nextSecret, !kg.phase, kg.gen+1)
+}
+
+func writePacketNonce(dst *[12]byte, iv *[12]byte, pn uint64) {
+	*dst = *iv
+	var pnBuf [8]byte
+	binary.BigEndian.PutUint64(pnBuf[:], pn)
+	for i := 0; i < 8; i++ {
+		dst[4+i] ^= pnBuf[i]
+	}
+}
+
+// replayWindow is a 1024-packet sliding bitmap rejecting duplicate and stale packets (0 allocs).
+type replayWindow struct {
+	initialized bool
+	largest     uint64
+	bits        [16]uint64 // 16 * 64 = 1024 packets
+}
+
+const replayWindowSize = 1024
+
+func (w *replayWindow) check(pn uint64) bool {
+	if !w.initialized {
+		return true
+	}
+	if pn > w.largest {
+		return true
+	}
+	diff := w.largest - pn
+	if diff >= replayWindowSize {
+		return false
+	}
+	word := diff >> 6
+	bit := diff & 63
+	return (w.bits[word] & (uint64(1) << bit)) == 0
+}
+
+func (w *replayWindow) record(pn uint64) {
+	if !w.initialized {
+		w.initialized = true
+		w.largest = pn
+		w.bits[0] = 1
+		return
+	}
+	if pn > w.largest {
+		shift := pn - w.largest
+		if shift >= replayWindowSize {
+			w.bits = [16]uint64{}
+		} else {
+			wordShift := int(shift >> 6)
+			bitShift := uint(shift & 63)
+			if wordShift > 0 {
+				for i := len(w.bits) - 1; i >= wordShift; i-- {
+					w.bits[i] = w.bits[i-wordShift]
+				}
+				for i := 0; i < wordShift; i++ {
+					w.bits[i] = 0
+				}
+			}
+			if bitShift > 0 {
+				for i := len(w.bits) - 1; i > 0; i-- {
+					w.bits[i] = (w.bits[i] << bitShift) | (w.bits[i-1] >> (64 - bitShift))
+				}
+				w.bits[0] <<= bitShift
+			}
+		}
+		w.largest = pn
+		w.bits[0] |= 1
+		return
+	}
+	diff := w.largest - pn
+	if diff >= replayWindowSize {
+		return
+	}
+	w.bits[diff>>6] |= uint64(1) << (diff & 63)
+}
+
+// packetCrypto manages per-session RFC 9001 AEAD + Header Protection + Key Phase + Anti-Replay.
+type packetCrypto struct {
+	suite            CipherSuite
+	baseMasterSecret [32]byte
+	txHP             headerProtector
+	rxHP             headerProtector
+
+	txMu             sync.Mutex
+	txCur            *aeadKeyGen
+	txPacketsInPhase uint64
+	keyUpdateLimit   uint64
+	txNonce          [12]byte // single-writer scratch avoids cipher.AEAD interface escape
+
+	rxMu     sync.Mutex
+	rxCur    *aeadKeyGen
+	rxPrev   *aeadKeyGen
+	rxNext   *aeadKeyGen
+	rxReplay replayWindow
+	rxNonce  [12]byte // single-reader scratch avoids cipher.AEAD interface escape
+
+	// Tracked atomically for read-only stats / tests.
+	txKeyPhase atomic.Uint64
+}
+
+func newPacketCrypto(
+	suite CipherSuite,
+	myEphPriv *ecdh.PrivateKey,
+	peerEphPubBytes []byte,
+	transcriptHash []byte,
+	isClient bool,
+) (*packetCrypto, error) {
+	peerEphPub, err := ecdh.X25519().NewPublicKey(peerEphPubBytes)
+	if err != nil {
+		return nil, err
+	}
+	shared, err := myEphPriv.ECDH(peerEphPub)
+	if err != nil {
+		return nil, err
+	}
+
+	master, err := hkdf.Extract(sha256.New, shared, transcriptHash)
+	if err != nil {
+		return nil, err
+	}
+	c2sSecret, err := hkdf.Expand(sha256.New, master, "muxocket v3 c2s", 32)
+	if err != nil {
+		return nil, err
+	}
+	s2cSecret, err := hkdf.Expand(sha256.New, master, "muxocket v3 s2c", 32)
+	if err != nil {
+		return nil, err
+	}
+
+	txSec, rxSec := s2cSecret, c2sSecret
+	if isClient {
+		txSec, rxSec = c2sSecret, s2cSecret
+	}
+
+	hpKeyLen := 16
+	if suite == CipherChaCha20Poly1305 {
+		hpKeyLen = 32
+	}
+	txHPKey, err := hkdf.Expand(sha256.New, txSec, "muxocket v3 hp", hpKeyLen)
+	if err != nil {
+		return nil, err
+	}
+	rxHPKey, err := hkdf.Expand(sha256.New, rxSec, "muxocket v3 hp", hpKeyLen)
+	if err != nil {
+		return nil, err
+	}
+
+	txHP, err := newHeaderProtector(suite, txHPKey)
+	if err != nil {
+		return nil, err
+	}
+	rxHP, err := newHeaderProtector(suite, rxHPKey)
+	if err != nil {
+		return nil, err
+	}
+
+	txCur, err := deriveAEADKeyGen(suite, txSec, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	rxCur, err := deriveAEADKeyGen(suite, rxSec, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	rxNext, err := rxCur.nextKeyGen(suite)
+	if err != nil {
+		return nil, err
+	}
+
+	pc := &packetCrypto{
+		suite:          suite,
+		txHP:           txHP,
+		rxHP:           rxHP,
+		txCur:          txCur,
+		rxCur:          rxCur,
+		rxNext:         rxNext,
+		keyUpdateLimit: defaultKeyUpdatePackets,
+	}
+	copy(pc.baseMasterSecret[:], master)
+	return pc, nil
+}
+
+// rekeyOnResumption ratchets both TX and RX traffic keys with fresh ephemeral
+// X25519 PFS material bound to the immutable baseMasterSecret and handshake
+// transcript, keeping header protection keys and monotonic packet numbers.
+func (pc *packetCrypto) rekeyOnResumption(
+	myEphPriv *ecdh.PrivateKey,
+	peerEphPubBytes []byte,
+	transcriptHash []byte,
+	resumeNonce uint16,
+	isClient bool,
+) error {
+	if pc == nil {
+		return nil
+	}
+	peerEphPub, err := ecdh.X25519().NewPublicKey(peerEphPubBytes)
+	if err != nil {
+		return err
+	}
+	shared, err := myEphPriv.ECDH(peerEphPub)
+	if err != nil {
+		return err
+	}
+
+	pc.txMu.Lock()
+	pc.rxMu.Lock()
+	defer pc.rxMu.Unlock()
+	defer pc.txMu.Unlock()
+
+	var salt [32 + 32]byte
+	copy(salt[0:32], pc.baseMasterSecret[:])
+	copy(salt[32:64], transcriptHash[:32])
+
+	master, err := hkdf.Extract(sha256.New, shared, salt[:])
+	if err != nil {
+		return err
+	}
+	c2sSec, err := hkdf.Expand(sha256.New, master, "muxocket v3 resume c2s", 32)
+	if err != nil {
+		return err
+	}
+	s2cSec, err := hkdf.Expand(sha256.New, master, "muxocket v3 resume s2c", 32)
+	if err != nil {
+		return err
+	}
+
+	txSec, rxSec := s2cSec, c2sSec
+	if isClient {
+		txSec, rxSec = c2sSec, s2cSec
+	}
+
+	// Deterministic phase bit from resumeNonce guarantees TX/RX phase alignment
+	// even if an earlier automatic key-update packet was lost before disconnect.
+	phase := (resumeNonce & 1) == 1
+	newTX, err := deriveAEADKeyGen(pc.suite, txSec, phase, pc.txCur.gen+1)
+	if err != nil {
+		return err
+	}
+	newRX, err := deriveAEADKeyGen(pc.suite, rxSec, phase, pc.rxCur.gen+1)
+	if err != nil {
+		return err
+	}
+	newRXNext, err := newRX.nextKeyGen(pc.suite)
+	if err != nil {
+		return err
+	}
+
+	pc.txCur = newTX
+	pc.txPacketsInPhase = 0
+	pc.txKeyPhase.Store(newTX.gen)
+
+	pc.rxPrev = pc.rxCur
+	pc.rxCur = newRX
+	pc.rxNext = newRXNext
+	return nil
+}
+
+// initiateKeyUpdate performs an RFC 9001 Section 6.1 TX key phase update.
+func (pc *packetCrypto) initiateKeyUpdate() error {
+	if pc == nil {
+		return nil
+	}
+	pc.txMu.Lock()
+	defer pc.txMu.Unlock()
+	next, err := pc.txCur.nextKeyGen(pc.suite)
+	if err != nil {
+		return err
+	}
+	pc.txCur = next
+	pc.txPacketsInPhase = 0
+	pc.txKeyPhase.Store(next.gen)
+	return nil
+}
+
+// sealAndProtect encrypts plaintext in-place inside pktBuf and applies RFC 9001 Header Protection.
+//
+// Layout of pktBuf before call:
+//   pktBuf[0 : pnOffset]         = flags + sid + optional varint PacketLength
+//   pktBuf[pnOffset : hdrLen]    = truncated PN (pnLen bytes)
+//   pktBuf[hdrLen : hdrLen+pLen] = plaintext frames (padded so pnLen + pLen >= 4)
+//   cap(pktBuf) >= hdrLen + pLen + AEADTagSize
+//
+// Returns the final wire slice pktBuf[:hdrLen+pLen+AEADTagSize].
+func (pc *packetCrypto) sealAndProtect(pktBuf []byte, pnOffset, pnLen, plainLen int, pn uint64) []byte {
+	pc.txMu.Lock()
+	if pc.keyUpdateLimit > 0 && pc.txPacketsInPhase >= pc.keyUpdateLimit {
+		if next, err := pc.txCur.nextKeyGen(pc.suite); err == nil {
+			pc.txCur = next
+			pc.txPacketsInPhase = 0
+			pc.txKeyPhase.Store(next.gen)
+		}
+	}
+	kg := pc.txCur
+	pc.txPacketsInPhase++
+	pc.txMu.Unlock()
+
+	if kg.phase {
+		pktBuf[0] |= shortFlagKeyPhase
+	} else {
+		pktBuf[0] &^= shortFlagKeyPhase
+	}
+
+	hdrLen := pnOffset + pnLen
+	aad := pktBuf[:hdrLen]
+	plaintext := pktBuf[hdrLen : hdrLen+plainLen]
+	writePacketNonce(&pc.txNonce, &kg.iv, pn)
+
+	// In-place AEAD Seal (Go crypto/cipher explicitly supports dst == plaintext[:0]).
+	sealed := kg.aead.Seal(plaintext[:0], pc.txNonce[:], plaintext, aad)
+	totalLen := hdrLen + len(sealed)
+
+	// RFC 9001 Section 5.4: sample starts at pnOffset + 4 (16 bytes).
+	sample := pktBuf[pnOffset+hpSampleOffset : pnOffset+hpSampleOffset+hpSampleLen]
+	mask := pc.txHP.mask(sample)
+	pktBuf[0] ^= mask[0] & shortFlagHPMask
+	for i := 0; i < pnLen; i++ {
+		pktBuf[pnOffset+i] ^= mask[1+i]
+	}
+
+	return pktBuf[:totalLen]
+}
+
+// unprotectAndOpen removes Header Protection, reconstructs PN, checks anti-replay,
+// and decrypts/authenticates the packet in-place.
+//
+// pkt must contain the complete packet starting at the flags byte:
+//   pkt[0 : pnOffset]      = flags + sid + optional varint PacketLength
+//   pkt[pnOffset :]        = protected PN + ciphertext + 16-byte AEAD tag
+//
+// Returns (plaintext slice inside pkt, full 62-bit pn, nil) on success.
+// On failure, does NOT modify replay window or key phase state.
+func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint64, error) {
+	if len(pkt) < pnOffset+hpSampleOffset+hpSampleLen {
+		return nil, 0, ErrDecryptFailed
+	}
+
+	// Copy masked bytes so we can restore or inspect safely without corrupting on failure.
+	sample := pkt[pnOffset+hpSampleOffset : pnOffset+hpSampleOffset+hpSampleLen]
+	mask := pc.rxHP.mask(sample)
+
+	firstByte := pkt[0] ^ (mask[0] & shortFlagHPMask)
+	if (firstByte & 0x18) != 0 { // RFC 9000 Section 17.3.1: reserved bits must be 0
+		return nil, 0, ErrDecryptFailed
+	}
+	pnLen := int(firstByte&shortFlagPNLenMask) + 1
+	keyPhase := (firstByte & shortFlagKeyPhase) != 0
+	hdrLen := pnOffset + pnLen
+	if len(pkt) < hdrLen+AEADTagSize {
+		return nil, 0, ErrDecryptFailed
+	}
+
+	// Unmask header into pkt (caller owns pkt slab and drops it on failure).
+	pkt[0] = firstByte
+	for i := 0; i < pnLen; i++ {
+		pkt[pnOffset+i] ^= mask[1+i]
+	}
+	truncatedPN := readTruncatedPN(pkt[pnOffset:hdrLen], pnLen)
+
+	pc.rxMu.Lock()
+	pn := decodePacketNumber(pc.rxReplay.largest, pc.rxReplay.initialized, truncatedPN, pnLen)
+	if !pc.rxReplay.check(pn) {
+		pc.rxMu.Unlock()
+		return nil, 0, ErrReplayPacket
+	}
+
+	cur := pc.rxCur
+	prev := pc.rxPrev
+	next := pc.rxNext
+	pc.rxMu.Unlock()
+
+	aad := pkt[:hdrLen]
+	ct := pkt[hdrLen:]
+
+	// Select candidate key generation based on KeyPhase bit.
+	var primary, fallback *aeadKeyGen
+	var usedNext bool
+	if keyPhase == cur.phase {
+		primary = cur
+		if prev != nil && prev.phase == keyPhase {
+			fallback = prev
+		}
+	} else {
+		// KeyPhase differs from current: either a newly initiated key update (next)
+		// or a delayed out-of-order packet from the previous phase (prev).
+		if next != nil && next.phase == keyPhase {
+			primary = next
+			usedNext = true
+			if prev != nil && prev.phase == keyPhase {
+				fallback = prev
+			}
+		} else if prev != nil && prev.phase == keyPhase {
+			primary = prev
+		}
+	}
+
+	if primary == nil {
+		return nil, 0, ErrDecryptFailed
+	}
+
+	var plain []byte
+	var err error
+	if fallback == nil {
+		// Fast path (99.999% of packets): in-place AEAD Open, 0 copies, 0 allocs.
+		writePacketNonce(&pc.rxNonce, &primary.iv, pn)
+		plain, err = primary.aead.Open(ct[:0], pc.rxNonce[:], ct, aad)
+	} else {
+		// Key-phase transition path: Go's AEAD.Open zeroes dst on auth failure, so decrypt
+		// primary into a scratch slab to preserve ct in case we must try fallback.
+		plainCap := len(ct) - AEADTagSize
+		if plainCap < 1 {
+			plainCap = 1
+		}
+		var tmpSlab *[]byte
+		var dst []byte
+		if plainCap <= MaxAllocSize {
+			tmpSlab = defaultAllocator.Get(plainCap)
+			dst = (*tmpSlab)[:0]
+		} else {
+			dst = make([]byte, 0, plainCap)
+		}
+		writePacketNonce(&pc.rxNonce, &primary.iv, pn)
+		dec, err1 := primary.aead.Open(dst, pc.rxNonce[:], ct, aad)
+		if err1 == nil {
+			copy(ct, dec)
+			plain = ct[:len(dec)]
+		} else {
+			usedNext = false
+			writePacketNonce(&pc.rxNonce, &fallback.iv, pn)
+			plain, err = fallback.aead.Open(ct[:0], pc.rxNonce[:], ct, aad)
+		}
+		if tmpSlab != nil {
+			_ = defaultAllocator.Put(tmpSlab)
+		}
+	}
+	if err != nil {
+		return nil, 0, ErrDecryptFailed
+	}
+
+	// Authentication succeeded: commit replay window and promote key phase if peer ratcheted.
+	pc.rxMu.Lock()
+	if !pc.rxReplay.check(pn) {
+		pc.rxMu.Unlock()
+		return nil, 0, ErrReplayPacket
+	}
+	pc.rxReplay.record(pn)
+	if usedNext && pc.rxNext == primary {
+		pc.rxPrev = pc.rxCur
+		pc.rxCur = primary
+		if nn, err := primary.nextKeyGen(pc.suite); err == nil {
+			pc.rxNext = nn
+		} else {
+			pc.rxNext = nil
+		}
+	}
+	pc.rxMu.Unlock()
+
+	return plain, pn, nil
+}
