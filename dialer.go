@@ -221,8 +221,25 @@ func initiatorExchange(
 					continue
 				}
 				respLen := int(binary.BigEndian.Uint16(dgramBuf[2:4]))
-				if respLen == 0 || respLen > MaxHandshakeLen || n != longHeaderLen+respLen {
+				if respLen == 0 || respLen > MaxHandshakeLen || n < longHeaderLen+respLen {
 					continue
+				}
+				// Tolerate trailing zero padding from L2 minimum frame lengths (e.g., IEEE 802.3
+				// 46-byte minimum Ethernet payload padding a 45-byte PKT_RETRY to 46 bytes).
+				if n > longHeaderLen+respLen {
+					if n > 64 {
+						continue
+					}
+					allZero := true
+					for _, b := range dgramBuf[longHeaderLen+respLen : n] {
+						if b != 0 {
+							allZero = false
+							break
+						}
+					}
+					if !allZero {
+						continue
+					}
 				}
 				pktType := dgramBuf[0]
 				respBuf := dgramBuf[longHeaderLen : longHeaderLen+respLen]
@@ -476,10 +493,19 @@ func isDatagramNetwork(network string) bool {
 	switch {
 	case strings.HasPrefix(network, "udp"),
 		strings.HasPrefix(network, "ip"),
+		strings.HasPrefix(network, "eth"),
+		network == "packet", network == "af_packet",
 		network == "unixgram", network == "unixpacket":
 		return true
 	}
 	return false
+}
+
+// datagramMTUConn can be implemented by custom L2/datagram net.Conn types
+// (e.g., Ethernet, AF_PACKET, custom radio/tunnel links) to advertise datagram
+// framing and MTU directly to Dial / Resume regardless of LocalAddr().Network().
+type datagramMTUConn interface {
+	MaxDatagramSize() int
 }
 
 func wrapTransport(conn net.Conn) net.Conn {
@@ -487,15 +513,24 @@ func wrapTransport(conn net.Conn) net.Conn {
 		return conn
 	}
 	la := conn.LocalAddr()
-	if la == nil || !isDatagramNetwork(la.Network()) {
+	mtuConn, hasMTU := conn.(datagramMTUConn)
+	isDgramNet := la != nil && isDatagramNetwork(la.Network())
+	if !isDgramNet && !hasMTU {
 		return conn
+	}
+	isRawIP := la != nil && strings.HasPrefix(la.Network(), "ip")
+	maxOut := 1500 - 28
+	if hasMTU && mtuConn.MaxDatagramSize() > 0 {
+		maxOut = mtuConn.MaxDatagramSize()
+	} else if la != nil && (strings.HasPrefix(la.Network(), "eth") || la.Network() == "packet" || la.Network() == "af_packet") {
+		maxOut = 1500
 	}
 	dc := &datagramConn{
 		Conn:    conn,
 		buf:     make([]byte, defaultDatagramBufSize),
-		isRawIP: strings.HasPrefix(la.Network(), "ip"),
+		isRawIP: isRawIP,
 	}
-	dc.maxOut.Store(1500 - 28)
+	dc.maxOut.Store(int32(maxOut))
 	return dc
 }
 
