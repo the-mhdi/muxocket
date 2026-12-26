@@ -462,9 +462,7 @@ func TestPacketListener_Close_CleansUpPeerConns(t *testing.T) {
 	_ = srv
 	_ = cli
 
-	ln.peerMu.RLock()
-	peersCount := len(ln.peerConns)
-	ln.peerMu.RUnlock()
+	peersCount := ln.peerConnCount()
 
 	if peersCount == 0 {
 		t.Fatal("expected peerConns to track active UDP subConn")
@@ -475,9 +473,7 @@ func TestPacketListener_Close_CleansUpPeerConns(t *testing.T) {
 	// Allow Close handlers to unbind
 	time.Sleep(20 * time.Millisecond)
 
-	ln.peerMu.RLock()
-	remainingPeers := len(ln.peerConns)
-	ln.peerMu.RUnlock()
+	remainingPeers := ln.peerConnCount()
 
 	if remainingPeers != 0 {
 		t.Fatalf("peerConns leaked: %d still registered after close", remainingPeers)
@@ -539,12 +535,9 @@ func TestPacketListener_SessionID_SameIPMultiplexing_And_SpoofResistance(t *test
 		_, _ = cliPconn.WriteTo(pkt, srvPconn.LocalAddr())
 	}
 	time.Sleep(20 * time.Millisecond)
-	ln.peerMu.RLock()
-	if n := len(ln.peerConns); n != 0 {
-		ln.peerMu.RUnlock()
+	if n := ln.peerConnCount(); n != 0 {
 		t.Fatalf("stray packets allocated %d packetSubConns", n)
 	}
-	ln.peerMu.RUnlock()
 
 	// Multiplex TWO independent sessions over the exact same simulated Raw IP address
 	// (10.0.0.2 -> 10.0.0.1).

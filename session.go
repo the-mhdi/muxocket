@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,8 @@ const (
 	DefaultSystemPacketWriteBuffer int = 4 * 1024 * 1024
 	DefaultSessionIDPoolSize       int = 4
 	maxActiveSessionIDs            int = 8
+	maxSIDRetiresPerSec            int = 32
+	maxCtrlFallbackGoroutines          = 16
 )
 
 const MaxBatchFramesInWriter int = 24
@@ -68,6 +71,8 @@ type sidManager struct {
 	prevTxSID     uint64 // brief grace SID on client while server transitions
 	nextSeq       uint64 // server-side sequence counter
 	retirePriorTo uint64
+	retireWinSec  int64
+	retireWinCnt  int
 	poolSize      int
 	isServer      bool
 
@@ -110,6 +115,8 @@ type Session struct {
 
 	pingSeq              atomic.Uint32
 	txPacketCount        atomic.Uint64
+	recvBuffered         atomic.Int64 // aggregate bytes buffered across all channel rings & reorder maps
+	ctrlFallbackActive   atomic.Int32
 	unknownChannelErrors atomic.Uint32
 	closed               atomic.Bool
 	suspended            atomic.Bool
@@ -161,6 +168,7 @@ type Config struct {
 
 	// Cryptography (Protocol v3 AEAD + Header Protection)
 	CipherSuite   CipherSuite
+	PrivateKey    ed25519.PrivateKey             // Optional static server identity key for Listen/ListenPacket (enables client VerifyPeerKey pinning)
 	VerifyPeerKey func(ed25519.PublicKey) error // Optional peer Ed25519 key verifier
 
 	// Stateless DoS & Session-Table Exhaustion Protection (Listen / ListenPacket)
@@ -505,11 +513,33 @@ func (s *Session) onNewSessionID(seq, retirePrior, sid uint64) {
 	}
 }
 
+func (s *Session) maxSessionRecvBytes() int64 {
+	m := int64(s.config.InitialSessionWindow) * 2
+	if sw := int64(s.config.InitialStreamWindow) * 2; sw > m {
+		m = sw
+	}
+	if minM := int64(s.config.MaxFrameDataSize) * 4; minM > m {
+		m = minM
+	}
+	return m
+}
+
 func (s *Session) onRetireSessionID(seq uint64) {
 	var retiredID uint64
 	var retireFn func(uint64)
 
 	s.sidMgr.mu.Lock()
+	nowSec := time.Now().Unix()
+	if s.sidMgr.retireWinSec != nowSec {
+		s.sidMgr.retireWinSec = nowSec
+		s.sidMgr.retireWinCnt = 1
+	} else {
+		if s.sidMgr.retireWinCnt >= maxSIDRetiresPerSec {
+			s.sidMgr.mu.Unlock()
+			return
+		}
+		s.sidMgr.retireWinCnt++
+	}
 	if s.sidMgr.activeCount <= 1 {
 		s.sidMgr.mu.Unlock()
 		return
@@ -742,6 +772,7 @@ func (s *Session) writeChannelDataFrame(f writeFrame, chClose <-chan struct{}) e
 }
 
 func (s *Session) writeControlFrameFallback(f writeFrame) {
+	defer s.ctrlFallbackActive.Add(-1)
 	select {
 	case <-s.die:
 		releaseFrame(&f)
@@ -761,6 +792,11 @@ func (s *Session) writeControlFrameNonBlocking(f writeFrame) bool {
 	case s.writer.ctrlQueue <- f:
 		return true
 	default:
+		if s.ctrlFallbackActive.Add(1) > maxCtrlFallbackGoroutines {
+			s.ctrlFallbackActive.Add(-1)
+			releaseFrame(&f)
+			return false
+		}
 		go s.writeControlFrameFallback(f)
 		return true
 	}
@@ -905,7 +941,13 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 			}
 			pos += n
 			if lr := s.getRecovery(); lr != nil {
-				lr.onAckReceived(&af, now)
+				var nextPN uint64
+				if s.writer != nil {
+					nextPN = s.writer.txPN.Load()
+				}
+				if lr.onAckReceived(&af, now, nextPN) {
+					return false, true
+				}
 			}
 
 		case ft >= frameTypeStreamBase && ft <= frameTypeStreamBase|frameStreamBitFin|frameStreamBitOff|frameStreamBitLen:
@@ -1000,7 +1042,7 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 		case ft == frameTypeMaxData:
 			ackEliciting = true
 			delta, n, ok := readVarint(plain[pos:])
-			if !ok {
+			if !ok || delta > math.MaxUint32 {
 				return false, true
 			}
 			pos += n
@@ -1019,7 +1061,7 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 			}
 			pos += n
 			delta, n, ok := readVarint(plain[pos:])
-			if !ok {
+			if !ok || delta > math.MaxUint32 {
 				return false, true
 			}
 			pos += n
@@ -1199,6 +1241,10 @@ func (s *Session) streamReadLoop(c io.ReadWriteCloser) {
 		}
 		if err != nil {
 			_ = defaultAllocator.Put(pBuf)
+			if errors.Is(err, ErrIntegrityLimitExceeded) || errors.Is(err, ErrKeyUpdateRateLimit) {
+				s.Close()
+				return
+			}
 			s.handleDisconnect(c)
 			return
 		}
@@ -1214,6 +1260,10 @@ func (s *Session) streamReadLoop(c io.ReadWriteCloser) {
 			return
 		}
 		if malformed {
+			if s.crypto != nil {
+				s.Close()
+				return
+			}
 			s.handleDisconnect(c)
 			return
 		}
@@ -1272,6 +1322,13 @@ func (s *Session) datagramReadLoop(c io.ReadWriteCloser, pr packetReader) {
 				plain, pn, err = s.unprotectRaw(pktSlice, pnOffset)
 			}
 			if err != nil {
+				if errors.Is(err, ErrIntegrityLimitExceeded) || errors.Is(err, ErrKeyUpdateRateLimit) {
+					if pBuf != nil {
+						_ = defaultAllocator.Put(pBuf)
+					}
+					s.Close()
+					return
+				}
 				// On datagram transports, silently discard forged/tampered/replayed packets.
 				offsetInPacket = pktEnd
 				continue
@@ -1292,6 +1349,13 @@ func (s *Session) datagramReadLoop(c io.ReadWriteCloser, pr packetReader) {
 				return
 			}
 			if malformed {
+				if s.crypto != nil {
+					if pBuf != nil {
+						_ = defaultAllocator.Put(pBuf)
+					}
+					s.Close()
+					return
+				}
 				break
 			}
 			offsetInPacket = pktEnd
@@ -1551,6 +1615,10 @@ func (s *Session) Close() error {
 			} else {
 				_ = conn.Close()
 			}
+		}
+
+		if s.crypto != nil {
+			s.crypto.zeroize()
 		}
 
 		for _, fn := range hooks {

@@ -31,8 +31,9 @@ const (
 const (
 	retryTokenLen          = 32
 	retryPayloadLen        = 8 + 1 + retryTokenLen // 41 bytes (+ 4B long header = 45B wire)
-	retryTokenTTLSec       = 30
+	retryTokenTTLSec       = 15
 	retrySecretRotateAfter = 5 * time.Minute
+	maxSpentRetrySalts     = 65536
 
 	DefaultMaxSessions           = 4096
 	DefaultRetryTriggerThreshold = 128
@@ -48,6 +49,12 @@ type retryManager struct {
 	hasPrev     bool
 	lastRotated time.Time
 
+	// Two-generation bounded single-use token tracker (prevents Retry token replay within TTL).
+	spentMu         sync.Mutex
+	curSpent        map[uint64]struct{}
+	prevSpent       map[uint64]struct{}
+	lastSpentRotate int64
+
 	// Lock-free 1-second sliding handshake arrival counter for RetryAuto burst detection.
 	windowSec   atomic.Int64
 	windowCount atomic.Int64
@@ -57,10 +64,12 @@ func newRetryManager(mode StatelessRetryMode, threshold int) *retryManager {
 	if threshold <= 0 {
 		threshold = DefaultRetryTriggerThreshold
 	}
+	now := time.Now()
 	rm := &retryManager{
-		mode:        mode,
-		threshold:   threshold,
-		lastRotated: time.Now(),
+		mode:            mode,
+		threshold:       threshold,
+		lastRotated:     now,
+		lastSpentRotate: now.Unix(),
 	}
 	_, _ = rand.Read(rm.curSecret[:])
 	return rm
@@ -173,7 +182,8 @@ func (rm *retryManager) issueToken(raddr net.Addr, uap netip.AddrPort) [retryTok
 	return tok
 }
 
-// verifyToken validates a 32-byte stateless Retry token without allocating session state.
+// verifyToken validates a 32-byte stateless Retry token and consumes it so it
+// cannot be replayed to bypass single-use address validation within the TTL window.
 func (rm *retryManager) verifyToken(token []byte, raddr net.Addr, uap netip.AddrPort) bool {
 	if rm == nil || len(token) != retryTokenLen {
 		return false
@@ -192,17 +202,54 @@ func (rm *retryManager) verifyToken(token []byte, raddr net.Addr, uap netip.Addr
 	hasPrev := rm.hasPrev
 	rm.mu.RUnlock()
 
+	valid := false
 	expected := computeRetryMAC(&cur, token[0:8], token[8:16], &addrDigest)
 	if subtle.ConstantTimeCompare(token[16:32], expected[:]) == 1 {
-		return true
-	}
-	if hasPrev {
+		valid = true
+	} else if hasPrev {
 		expectedPrev := computeRetryMAC(&prev, token[0:8], token[8:16], &addrDigest)
 		if subtle.ConstantTimeCompare(token[16:32], expectedPrev[:]) == 1 {
-			return true
+			valid = true
 		}
 	}
-	return false
+	if !valid {
+		return false
+	}
+
+	return rm.consumeSpentToken(token, nowSec)
+}
+
+func (rm *retryManager) consumeSpentToken(token []byte, nowSec int64) bool {
+	// Combine 64-bit random salt and first 64 bits of MAC tag into a 64-bit token ID.
+	key := binary.BigEndian.Uint64(token[8:16]) ^ binary.BigEndian.Uint64(token[16:24])
+
+	rm.spentMu.Lock()
+	defer rm.spentMu.Unlock()
+
+	if nowSec-rm.lastSpentRotate >= retryTokenTTLSec+2 {
+		rm.prevSpent = rm.curSpent
+		rm.curSpent = nil
+		rm.lastSpentRotate = nowSec
+	}
+	if rm.curSpent != nil {
+		if _, used := rm.curSpent[key]; used {
+			return false
+		}
+	}
+	if rm.prevSpent != nil {
+		if _, used := rm.prevSpent[key]; used {
+			return false
+		}
+	}
+	if len(rm.curSpent) >= maxSpentRetrySalts {
+		// Fail closed if table is saturated within a single 15s window.
+		return false
+	}
+	if rm.curSpent == nil {
+		rm.curSpent = make(map[uint64]struct{}, 64)
+	}
+	rm.curSpent[key] = struct{}{}
+	return true
 }
 
 // buildRetryPacket constructs the 45-byte Long Header PKT_RETRY datagram.

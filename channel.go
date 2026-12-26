@@ -248,6 +248,7 @@ func (c *Channel) Read(b []byte) (int, error) {
 
 		if totalRead > 0 {
 			c.ringBytes.Add(-int64(totalRead))
+			c.session.recvBuffered.Add(-int64(totalRead))
 			c.flow.OnRead(totalRead)
 			return totalRead, nil
 		}
@@ -292,6 +293,7 @@ func (c *Channel) Read(b []byte) (int, error) {
 				break
 			}
 			c.ringBytes.Add(-int64(totalRead))
+			c.session.recvBuffered.Add(-int64(totalRead))
 			c.flow.OnRead(totalRead)
 			return totalRead, nil
 		}
@@ -445,6 +447,7 @@ func (c *Channel) WriteTo(w io.Writer) (int64, error) {
 					_ = defaultAllocator.Put(d)
 				}
 				c.ringBytes.Add(-int64(n))
+				c.session.recvBuffered.Add(-int64(n))
 				c.flow.OnRead(n)
 			}
 			if err != nil {
@@ -609,7 +612,7 @@ func (c *Channel) feed(buffer *[]byte) error {
 		}
 		return io.ErrClosedPipe
 	}
-	if c.ringBytes.Load() >= c.maxRecvBytes() {
+	if c.ringBytes.Load() >= c.maxRecvBytes() || c.session.recvBuffered.Load() >= c.session.maxSessionRecvBytes() {
 		return io.ErrShortBuffer
 	}
 	n := int64(len(*buffer))
@@ -617,6 +620,7 @@ func (c *Channel) feed(buffer *[]byte) error {
 		return io.ErrClosedPipe
 	}
 	c.ringBytes.Add(n)
+	c.session.recvBuffered.Add(n)
 
 	if c.waitState.Load() == stateWaiting {
 		c.wakeReader()
@@ -634,7 +638,7 @@ func (c *Channel) feedPayload(payload []byte, head *[]byte) error {
 		}
 		return io.ErrClosedPipe
 	}
-	if c.ringBytes.Load() >= c.maxRecvBytes() {
+	if c.ringBytes.Load() >= c.maxRecvBytes() || c.session.recvBuffered.Load() >= c.session.maxSessionRecvBytes() {
 		if head != nil {
 			_ = defaultAllocator.Put(head)
 		}
@@ -648,6 +652,7 @@ func (c *Channel) feedPayload(payload []byte, head *[]byte) error {
 		return io.ErrClosedPipe
 	}
 	c.ringBytes.Add(n)
+	c.session.recvBuffered.Add(n)
 
 	if c.waitState.Load() == stateWaiting {
 		c.wakeReader()
@@ -674,8 +679,8 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 
 	case offset == c.readOffset:
 		// Receiver-enforced flow-control cap: do not advance readOffset or ACK
-		// if a misbehaving peer floods far beyond InitialStreamWindow while app is paused.
-		if !c.closed.Load() && c.ringBytes.Load() >= c.maxRecvBytes() {
+		// if a misbehaving peer floods beyond per-stream or session-wide receive limits.
+		if !c.closed.Load() && (c.ringBytes.Load() >= c.maxRecvBytes() || c.session.recvBuffered.Load() >= c.session.maxSessionRecvBytes()) {
 			if head != nil {
 				_ = defaultAllocator.Put(head)
 			}
@@ -703,6 +708,8 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 			}
 			delete(c.reorderMap, c.readOffset)
 			c.reorderBytes -= uint64(nextFrame.length)
+			// Move accounting cleanly from reorderMap to ring (net 0 when feedPayload succeeds).
+			c.session.recvBuffered.Add(-int64(nextFrame.length))
 			if err := c.feedPayload(nextFrame.payload, nextFrame.head); err != nil {
 				c.creditSession(nextFrame.length)
 			}
@@ -721,6 +728,7 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 		maxBytes := c.maxReorderBytes()
 		if offset-c.readOffset > maxBytes ||
 			c.reorderBytes+uint64(length) > maxBytes ||
+			c.session.recvBuffered.Load()+int64(length) > c.session.maxSessionRecvBytes() ||
 			len(c.reorderMap) >= c.maxReorderEntries() {
 			if head != nil {
 				_ = defaultAllocator.Put(head)
@@ -738,6 +746,7 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 				rf.length = length
 				c.reorderMap[offset] = rf
 				c.reorderBytes += uint64(length)
+				c.session.recvBuffered.Add(int64(length))
 				if len(c.reorderMap) > c.reorderPeak {
 					c.reorderPeak = len(c.reorderMap)
 				}
@@ -886,7 +895,7 @@ func (c *Channel) finalize() {
 		c.cleanupReliability()
 		c.readMu.Lock()
 		if !c.drainable.Load() || c.ring.Length() == 0 {
-			c.ring.Close()
+			c.drainRing()
 		}
 		c.readMu.Unlock()
 		c.session.removeChannelIf(c.id, c)
@@ -960,7 +969,10 @@ func (c *Channel) cleanupReliability() {
 		reorderPool.Put(f)
 	}
 	c.reorderMap = nil
-	c.reorderBytes = 0
+	if c.reorderBytes > 0 {
+		c.session.recvBuffered.Add(-int64(c.reorderBytes))
+		c.reorderBytes = 0
+	}
 	c.reorderPeak = 0
 	c.reorderMu.Unlock()
 }
@@ -988,6 +1000,7 @@ func (c *Channel) drainRing() {
 
 		if discardedBytes > 0 {
 			c.ringBytes.Add(-int64(discardedBytes))
+			c.session.recvBuffered.Add(-int64(discardedBytes))
 			if c.session.flow.enabled {
 				c.session.flow.OnRead(discardedBytes)
 			}

@@ -12,6 +12,7 @@ import (
 	"math/bits"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -39,12 +40,18 @@ const (
 
 	// Default automatic key-update interval (well below RFC 9001 Section 6.6 2^23 AES-GCM limit).
 	defaultKeyUpdatePackets uint64 = 1 << 22
+	// RFC 9001 Section 6.6 integrity failure limit (conservative threshold well below 2^52).
+	maxDecryptFailures uint64 = 1 << 20
+	// Peer-initiated Key Phase update rate limit (prevents per-packet HKDF CPU DoS).
+	maxKeyUpdatesPerSec = 4
 )
 
 var (
 	ErrCipherNegotiationFailed = errors.New("no mutually supported cipher suite")
 	ErrDecryptFailed           = errors.New("packet authentication failed")
 	ErrReplayPacket            = errors.New("replayed or stale packet number")
+	ErrIntegrityLimitExceeded  = errors.New("AEAD decryption failure limit exceeded")
+	ErrKeyUpdateRateLimit      = errors.New("peer key phase update rate limit exceeded")
 )
 
 func (c CipherSuite) String() string {
@@ -294,6 +301,8 @@ func deriveAEADKeyGen(suite CipherSuite, secret []byte, phase bool, gen uint64) 
 	}
 	copy(kg.iv[:], ivBytes)
 	copy(kg.secret[:], secret)
+	wipeBytes(key)
+	wipeBytes(ivBytes)
 	return kg, nil
 }
 
@@ -314,14 +323,14 @@ func writePacketNonce(dst *[12]byte, iv *[12]byte, pn uint64) {
 	}
 }
 
-// replayWindow is a 1024-packet sliding bitmap rejecting duplicate and stale packets (0 allocs).
+// replayWindow is a 4096-packet sliding bitmap rejecting duplicate and stale packets (0 allocs).
 type replayWindow struct {
 	initialized bool
 	largest     uint64
-	bits        [16]uint64 // 16 * 64 = 1024 packets
+	bits        [64]uint64 // 64 * 64 = 4096 packets
 }
 
-const replayWindowSize = 1024
+const replayWindowSize = 4096
 
 func (w *replayWindow) check(pn uint64) bool {
 	if !w.initialized {
@@ -349,7 +358,7 @@ func (w *replayWindow) record(pn uint64) {
 	if pn > w.largest {
 		shift := pn - w.largest
 		if shift >= replayWindowSize {
-			w.bits = [16]uint64{}
+			w.bits = [64]uint64{}
 		} else {
 			wordShift := int(shift >> 6)
 			bitShift := uint(shift & 63)
@@ -379,6 +388,20 @@ func (w *replayWindow) record(pn uint64) {
 	w.bits[diff>>6] |= uint64(1) << (diff & 63)
 }
 
+func wipeBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+// zeroize wipes the HKDF chaining secret. Note: iv, phase, and aead remain
+// immutable so lock-free readers (sealAndProtect / unprotectAndOpen) never race.
+func (kg *aeadKeyGen) zeroize() {
+	if kg != nil {
+		wipeBytes(kg.secret[:])
+	}
+}
+
 // packetCrypto manages per-session RFC 9001 AEAD + Header Protection + Key Phase + Anti-Replay.
 type packetCrypto struct {
 	suite            CipherSuite
@@ -387,17 +410,22 @@ type packetCrypto struct {
 	rxHP             headerProtector
 
 	txMu             sync.Mutex
-	txCur            *aeadKeyGen
-	txPacketsInPhase uint64
+	txCur            atomic.Pointer[aeadKeyGen] // lock-free read on hot TX path
+	txPacketsInPhase atomic.Uint64
 	keyUpdateLimit   uint64
 	txNonce          [12]byte // single-writer scratch avoids cipher.AEAD interface escape
+	closed           bool
 
-	rxMu     sync.Mutex
-	rxCur    *aeadKeyGen
-	rxPrev   *aeadKeyGen
-	rxNext   *aeadKeyGen
-	rxReplay replayWindow
-	rxNonce  [12]byte // single-reader scratch avoids cipher.AEAD interface escape
+	rxMu              sync.Mutex
+	rxCur             *aeadKeyGen
+	rxPrev            *aeadKeyGen
+	rxNext            *aeadKeyGen
+	rxCurPhaseStartPN uint64
+	rxKeyUpdateWinSec int64
+	rxKeyUpdateWinCnt int
+	rxReplay          replayWindow
+	rxNonce           [12]byte // single-reader scratch avoids cipher.AEAD interface escape
+	rxDecryptFailures atomic.Uint64
 
 	// Tracked atomically for read-only stats / tests.
 	txKeyPhase atomic.Uint64
@@ -476,18 +504,43 @@ func newPacketCrypto(
 		suite:          suite,
 		txHP:           txHP,
 		rxHP:           rxHP,
-		txCur:          txCur,
 		rxCur:          rxCur,
 		rxNext:         rxNext,
 		keyUpdateLimit: defaultKeyUpdatePackets,
 	}
+	pc.txCur.Store(txCur)
 	copy(pc.baseMasterSecret[:], master)
+	wipeBytes(shared)
+	wipeBytes(master)
+	wipeBytes(c2sSecret)
+	wipeBytes(s2cSecret)
+	wipeBytes(txHPKey)
+	wipeBytes(rxHPKey)
 	return pc, nil
 }
 
-// rekeyOnResumption ratchets both TX and RX traffic keys with fresh ephemeral
-// X25519 PFS material bound to the immutable baseMasterSecret and handshake
-// transcript, keeping header protection keys and monotonic packet numbers.
+// zeroize wipes retained key secrets from memory on session shutdown.
+func (pc *packetCrypto) zeroize() {
+	if pc == nil {
+		return
+	}
+	pc.txMu.Lock()
+	pc.rxMu.Lock()
+	pc.closed = true
+	wipeBytes(pc.baseMasterSecret[:])
+	if cur := pc.txCur.Load(); cur != nil {
+		cur.zeroize()
+	}
+	pc.rxCur.zeroize()
+	pc.rxPrev.zeroize()
+	pc.rxNext.zeroize()
+	pc.rxMu.Unlock()
+	pc.txMu.Unlock()
+}
+
+// rekeyOnResumption ratchets both TX and RX traffic keys (and baseMasterSecret)
+// with fresh ephemeral X25519 PFS material bound to the handshake transcript,
+// keeping header protection keys and monotonic packet numbers.
 func (pc *packetCrypto) rekeyOnResumption(
 	myEphPriv *ecdh.PrivateKey,
 	peerEphPubBytes []byte,
@@ -506,28 +559,41 @@ func (pc *packetCrypto) rekeyOnResumption(
 	if err != nil {
 		return err
 	}
+	defer wipeBytes(shared)
 
 	pc.txMu.Lock()
 	pc.rxMu.Lock()
 	defer pc.rxMu.Unlock()
 	defer pc.txMu.Unlock()
+	if pc.closed {
+		return ErrSessionClosed
+	}
 
 	var salt [32 + 32]byte
 	copy(salt[0:32], pc.baseMasterSecret[:])
 	copy(salt[32:64], transcriptHash[:32])
+	defer wipeBytes(salt[:])
 
 	master, err := hkdf.Extract(sha256.New, shared, salt[:])
 	if err != nil {
 		return err
 	}
+	defer wipeBytes(master)
 	c2sSec, err := hkdf.Expand(sha256.New, master, "muxocket v3 resume c2s", 32)
 	if err != nil {
 		return err
 	}
+	defer wipeBytes(c2sSec)
 	s2cSec, err := hkdf.Expand(sha256.New, master, "muxocket v3 resume s2c", 32)
 	if err != nil {
 		return err
 	}
+	defer wipeBytes(s2cSec)
+	nextBase, err := hkdf.Expand(sha256.New, master, "muxocket v3 next base", 32)
+	if err != nil {
+		return err
+	}
+	defer wipeBytes(nextBase)
 
 	txSec, rxSec := s2cSec, c2sSec
 	if isClient {
@@ -537,7 +603,8 @@ func (pc *packetCrypto) rekeyOnResumption(
 	// Deterministic phase bit from resumeNonce guarantees TX/RX phase alignment
 	// even if an earlier automatic key-update packet was lost before disconnect.
 	phase := (resumeNonce & 1) == 1
-	newTX, err := deriveAEADKeyGen(pc.suite, txSec, phase, pc.txCur.gen+1)
+	oldTX := pc.txCur.Load()
+	newTX, err := deriveAEADKeyGen(pc.suite, txSec, phase, oldTX.gen+1)
 	if err != nil {
 		return err
 	}
@@ -550,13 +617,18 @@ func (pc *packetCrypto) rekeyOnResumption(
 		return err
 	}
 
-	pc.txCur = newTX
-	pc.txPacketsInPhase = 0
+	// Ratchet baseMasterSecret forward for post-compromise security and wipe discarded secrets.
+	copy(pc.baseMasterSecret[:], nextBase)
+	pc.txCur.Store(newTX)
+	pc.txPacketsInPhase.Store(0)
 	pc.txKeyPhase.Store(newTX.gen)
+	oldTX.zeroize()
 
+	pc.rxPrev.zeroize()
 	pc.rxPrev = pc.rxCur
 	pc.rxCur = newRX
 	pc.rxNext = newRXNext
+	pc.rxCurPhaseStartPN = pc.rxReplay.largest
 	return nil
 }
 
@@ -567,37 +639,40 @@ func (pc *packetCrypto) initiateKeyUpdate() error {
 	}
 	pc.txMu.Lock()
 	defer pc.txMu.Unlock()
-	next, err := pc.txCur.nextKeyGen(pc.suite)
+	if pc.closed {
+		return ErrSessionClosed
+	}
+	cur := pc.txCur.Load()
+	next, err := cur.nextKeyGen(pc.suite)
 	if err != nil {
 		return err
 	}
-	pc.txCur = next
-	pc.txPacketsInPhase = 0
+	pc.txCur.Store(next)
+	pc.txPacketsInPhase.Store(0)
 	pc.txKeyPhase.Store(next.gen)
+	cur.zeroize()
 	return nil
 }
 
 // sealAndProtect encrypts plaintext in-place inside pktBuf and applies RFC 9001 Header Protection.
-//
-// Layout of pktBuf before call:
-//   pktBuf[0 : pnOffset]         = flags + sid + optional varint PacketLength
-//   pktBuf[pnOffset : hdrLen]    = truncated PN (pnLen bytes)
-//   pktBuf[hdrLen : hdrLen+pLen] = plaintext frames (padded so pnLen + pLen >= 4)
-//   cap(pktBuf) >= hdrLen + pLen + AEADTagSize
-//
-// Returns the final wire slice pktBuf[:hdrLen+pLen+AEADTagSize].
+// Lock-free on the hot TX path; acquires txMu only on rare key phase rotation.
 func (pc *packetCrypto) sealAndProtect(pktBuf []byte, pnOffset, pnLen, plainLen int, pn uint64) []byte {
-	pc.txMu.Lock()
-	if pc.keyUpdateLimit > 0 && pc.txPacketsInPhase >= pc.keyUpdateLimit {
-		if next, err := pc.txCur.nextKeyGen(pc.suite); err == nil {
-			pc.txCur = next
-			pc.txPacketsInPhase = 0
-			pc.txKeyPhase.Store(next.gen)
+	kg := pc.txCur.Load()
+	if pc.keyUpdateLimit > 0 && pc.txPacketsInPhase.Add(1) > pc.keyUpdateLimit {
+		pc.txMu.Lock()
+		cur := pc.txCur.Load()
+		if pc.txPacketsInPhase.Load() > pc.keyUpdateLimit {
+			if next, err := cur.nextKeyGen(pc.suite); err == nil {
+				pc.txCur.Store(next)
+				pc.txPacketsInPhase.Store(1)
+				pc.txKeyPhase.Store(next.gen)
+				cur.zeroize()
+				cur = next
+			}
 		}
+		kg = cur
+		pc.txMu.Unlock()
 	}
-	kg := pc.txCur
-	pc.txPacketsInPhase++
-	pc.txMu.Unlock()
 
 	if kg.phase {
 		pktBuf[0] |= shortFlagKeyPhase
@@ -627,19 +702,11 @@ func (pc *packetCrypto) sealAndProtect(pktBuf []byte, pnOffset, pnLen, plainLen 
 
 // unprotectAndOpen removes Header Protection, reconstructs PN, checks anti-replay,
 // and decrypts/authenticates the packet in-place.
-//
-// pkt must contain the complete packet starting at the flags byte:
-//   pkt[0 : pnOffset]      = flags + sid + optional varint PacketLength
-//   pkt[pnOffset :]        = protected PN + ciphertext + 16-byte AEAD tag
-//
-// Returns (plaintext slice inside pkt, full 62-bit pn, nil) on success.
-// On failure, does NOT modify replay window or key phase state.
 func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint64, error) {
 	if len(pkt) < pnOffset+hpSampleOffset+hpSampleLen {
 		return nil, 0, ErrDecryptFailed
 	}
 
-	// Copy masked bytes so we can restore or inspect safely without corrupting on failure.
 	sample := pkt[pnOffset+hpSampleOffset : pnOffset+hpSampleOffset+hpSampleLen]
 	mask := pc.rxHP.mask(sample)
 
@@ -654,7 +721,6 @@ func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint
 		return nil, 0, ErrDecryptFailed
 	}
 
-	// Unmask header into pkt (caller owns pkt slab and drops it on failure).
 	pkt[0] = firstByte
 	for i := 0; i < pnLen; i++ {
 		pkt[pnOffset+i] ^= mask[1+i]
@@ -668,6 +734,8 @@ func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint
 		return nil, 0, ErrReplayPacket
 	}
 
+	// RFC 9001 Section 6.1: Only a packet strictly newer than largest received PN may promote keys.
+	allowPromote := !pc.rxReplay.initialized || pn > pc.rxReplay.largest
 	cur := pc.rxCur
 	prev := pc.rxPrev
 	next := pc.rxNext
@@ -685,9 +753,9 @@ func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint
 			fallback = prev
 		}
 	} else {
-		// KeyPhase differs from current: either a newly initiated key update (next)
+		// KeyPhase differs from current: either a newly initiated key update (next, only for newer PNs)
 		// or a delayed out-of-order packet from the previous phase (prev).
-		if next != nil && next.phase == keyPhase {
+		if allowPromote && next != nil && next.phase == keyPhase {
 			primary = next
 			usedNext = true
 			if prev != nil && prev.phase == keyPhase {
@@ -699,18 +767,15 @@ func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint
 	}
 
 	if primary == nil {
-		return nil, 0, ErrDecryptFailed
+		return nil, 0, pc.recordDecryptFailure()
 	}
 
 	var plain []byte
 	var err error
 	if fallback == nil {
-		// Fast path (99.999% of packets): in-place AEAD Open, 0 copies, 0 allocs.
 		writePacketNonce(&pc.rxNonce, &primary.iv, pn)
 		plain, err = primary.aead.Open(ct[:0], pc.rxNonce[:], ct, aad)
 	} else {
-		// Key-phase transition path: Go's AEAD.Open zeroes dst on auth failure, so decrypt
-		// primary into a scratch slab to preserve ct in case we must try fallback.
 		plainCap := len(ct) - AEADTagSize
 		if plainCap < 1 {
 			plainCap = 1
@@ -738,26 +803,54 @@ func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint
 		}
 	}
 	if err != nil {
-		return nil, 0, ErrDecryptFailed
+		return nil, 0, pc.recordDecryptFailure()
 	}
 
-	// Authentication succeeded: commit replay window and promote key phase if peer ratcheted.
+	// Authentication succeeded: commit replay window, rate-limit Key Phase promotion,
+	// and expire obsolete rxPrev keys for post-compromise forward secrecy.
 	pc.rxMu.Lock()
 	if !pc.rxReplay.check(pn) {
 		pc.rxMu.Unlock()
 		return nil, 0, ErrReplayPacket
 	}
-	pc.rxReplay.record(pn)
 	if usedNext && pc.rxNext == primary {
+		nowSec := time.Now().Unix()
+		if pc.rxKeyUpdateWinSec != nowSec {
+			pc.rxKeyUpdateWinSec = nowSec
+			pc.rxKeyUpdateWinCnt = 1
+		} else {
+			pc.rxKeyUpdateWinCnt++
+			if pc.rxKeyUpdateWinCnt > maxKeyUpdatesPerSec {
+				pc.rxMu.Unlock()
+				return nil, 0, ErrKeyUpdateRateLimit
+			}
+		}
+		pc.rxReplay.record(pn)
+		pc.rxPrev.zeroize()
 		pc.rxPrev = pc.rxCur
 		pc.rxCur = primary
+		pc.rxCurPhaseStartPN = pn
 		if nn, err := primary.nextKeyGen(pc.suite); err == nil {
 			pc.rxNext = nn
 		} else {
 			pc.rxNext = nil
 		}
+	} else {
+		pc.rxReplay.record(pn)
+		// Discard rxPrev once replay window has completely moved past its generation (RFC 9001 Section 6.5).
+		if pc.rxPrev != nil && pc.rxReplay.largest > pc.rxCurPhaseStartPN+replayWindowSize {
+			pc.rxPrev.zeroize()
+			pc.rxPrev = nil
+		}
 	}
 	pc.rxMu.Unlock()
 
 	return plain, pn, nil
+}
+
+func (pc *packetCrypto) recordDecryptFailure() error {
+	if pc.rxDecryptFailures.Add(1) > maxDecryptFailures {
+		return ErrIntegrityLimitExceeded
+	}
+	return ErrDecryptFailed
 }

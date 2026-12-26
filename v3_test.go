@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"runtime"
 	"sync"
@@ -848,10 +849,7 @@ func TestV3_StatelessRetry_AlwaysMode_CookieFlow_And_SpoofDefense(t *testing.T) 
 	if n := ln.activeSessionCount(); n != 0 {
 		t.Fatalf("stateless Retry flood allocated %d sessions (want 0)", n)
 	}
-	ln.peerMu.RLock()
-	pcCount := len(ln.peerConns)
-	ln.peerMu.RUnlock()
-	if pcCount != 0 {
+	if pcCount := ln.peerConnCount(); pcCount != 0 {
 		t.Fatalf("stateless Retry flood allocated %d peerConns (want 0)", pcCount)
 	}
 
@@ -1072,9 +1070,7 @@ func TestV3_RotatingSessionIDs_ManualAndAutoRotation(t *testing.T) {
 	ln.mu.RLock()
 	_, stillInSessions := ln.sessions[oldID]
 	ln.mu.RUnlock()
-	ln.peerMu.RLock()
-	_, stillInPeers := ln.peerConns[oldID]
-	ln.peerMu.RUnlock()
+	stillInPeers := ln.hasPeerConn(oldID)
 	if stillInSessions || stillInPeers {
 		t.Fatalf("retired SessionID %x still present: sessions=%v peerConns=%v", oldID, stillInSessions, stillInPeers)
 	}
@@ -1430,9 +1426,7 @@ func TestV3_SessionChurn_NoMemoryOrGoroutineLeak(t *testing.T) {
 		sLen := len(ln.sessions)
 		sCnt := ln.sessionCount
 		ln.mu.RUnlock()
-		ln.peerMu.RLock()
-		pLen := len(ln.peerConns)
-		ln.peerMu.RUnlock()
+		pLen := ln.peerConnCount()
 		if sLen == 0 && sCnt == 0 && pLen == 0 {
 			break
 		}
@@ -1443,9 +1437,7 @@ func TestV3_SessionChurn_NoMemoryOrGoroutineLeak(t *testing.T) {
 	sLen := len(ln.sessions)
 	sCnt := ln.sessionCount
 	ln.mu.RUnlock()
-	ln.peerMu.RLock()
-	pLen := len(ln.peerConns)
-	ln.peerMu.RUnlock()
+	pLen := ln.peerConnCount()
 	if sLen != 0 || sCnt != 0 || pLen != 0 {
 		t.Fatalf("Listener leak after churn: sessions=%d sessionCount=%d peerConns=%d", sLen, sCnt, pLen)
 	}
@@ -1460,5 +1452,848 @@ func TestV3_SessionChurn_NoMemoryOrGoroutineLeak(t *testing.T) {
 	// Heap growth after 35 encrypted sessions must stay modest (< 4 MiB).
 	if mAfter.HeapAlloc > mBefore.HeapAlloc+4*1024*1024 {
 		t.Fatalf("heap grew excessively across 35 sessions: before=%d after=%d", mBefore.HeapAlloc, mAfter.HeapAlloc)
+	}
+}
+
+// ============================================================================
+// SECURITY & PERFORMANCE AUDIT REMEDIATION TESTS (S1-S11, P1-P3, P5)
+// ============================================================================
+
+// sealTestPacket encrypts & header-protects a short-header test packet using a
+// session's current TX key generation without racing against writeLoop's scratch buffers.
+func sealTestPacket(pc *packetCrypto, sid, pn uint64, payload []byte) []byte {
+	pnLen := 4
+	if len(payload) < hpSampleOffset {
+		padded := make([]byte, hpSampleOffset)
+		copy(padded, payload)
+		payload = padded
+	}
+	pkt := make([]byte, ShortHeaderBaseLen+pnLen+len(payload)+AEADTagSize)
+	pkt[0] = shortFlagBase | uint8(pnLen-1)
+	binary.BigEndian.PutUint64(pkt[1:9], sid)
+	putPacketNumber(pkt[ShortHeaderBaseLen:], pn, pnLen)
+	copy(pkt[ShortHeaderBaseLen+pnLen:], payload)
+
+	kg := pc.txCur.Load()
+	if kg.phase {
+		pkt[0] |= shortFlagKeyPhase
+	}
+	hdrLen := ShortHeaderBaseLen + pnLen
+	var nonce [12]byte
+	writePacketNonce(&nonce, &kg.iv, pn)
+	sealed := kg.aead.Seal(pkt[hdrLen:hdrLen], nonce[:], pkt[hdrLen:hdrLen+len(payload)], pkt[:hdrLen])
+	totalLen := hdrLen + len(sealed)
+
+	hp := pc.txHP // local value copy with private aesBuf
+	sample := pkt[ShortHeaderBaseLen+hpSampleOffset : ShortHeaderBaseLen+hpSampleOffset+hpSampleLen]
+	mask := hp.mask(sample)
+	pkt[0] ^= mask[0] & shortFlagHPMask
+	for i := 0; i < pnLen; i++ {
+		pkt[ShortHeaderBaseLen+i] ^= mask[1+i]
+	}
+	return pkt[:totalLen]
+}
+
+// S1: Malicious ACK acknowledging an unsent future packet number must be rejected
+// as a protocol violation without triggering false loss detection or CWND collapse.
+func TestV3_Audit_S1_UnsentFutureAckRejected(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.RetransmitTimeout = 40 * time.Millisecond
+
+	_, srv, cli, cleanup := createUDPSessionPair(t, 1400, cfg)
+	defer cleanup()
+
+	lr := srv.getRecovery()
+	if lr == nil {
+		t.Fatal("expected lossRecovery on reliable session")
+	}
+
+	// Unit-level verification: future largestAcked >= maxSentPN returns protocolViolation=true
+	badAck := ackFrame{
+		largestAcked: 50000,
+		rangeCount:   1,
+	}
+	badAck.ranges[0] = ackRange{low: 50000, high: 50000}
+	if !lr.onAckReceived(&badAck, time.Now(), srv.writer.txPN.Load()) {
+		t.Fatal("expected protocolViolation=true for ACK of unsent future PN")
+	}
+	if lr.fastRetransmits.Load() != 0 {
+		t.Fatalf("future ACK triggered false fast retransmits: %d", lr.fastRetransmits.Load())
+	}
+
+	// End-to-end authenticated packet carrying an unsent-PN ACK must close peer session.
+	var payload []byte
+	payload = appendAckFrame(payload, &badAck)
+	pn := cli.writer.txPN.Add(1) - 1
+	wire := sealTestPacket(cli.crypto, cli.ID(), pn, payload)
+	if _, err := cli.getConn().Write(wire); err != nil {
+		t.Fatalf("failed sending test ACK packet: %v", err)
+	}
+
+	select {
+	case <-srv.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer did not close session after authenticated future-PN ACK violation")
+	}
+}
+
+type blackholeConn struct {
+	die  chan struct{}
+	once sync.Once
+}
+
+func (b *blackholeConn) Read(p []byte) (int, error)  { <-b.die; return 0, io.EOF }
+func (b *blackholeConn) Write(p []byte) (int, error) { return len(p), nil }
+func (b *blackholeConn) Close() error                { b.once.Do(func() { close(b.die) }); return nil }
+
+// S2: Control frames (NEW_SID, RST) on a blackholed link with KeepAlive=false
+// must obey MaxRetransmit and prune sentPacket history instead of leaking unboundedly.
+func TestV3_Audit_S2_BlackholedControlFrameBounded(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.KeepAlive = false
+	cfg.RetransmitTimeout = 10 * time.Millisecond
+	cfg.AckInterval = 5 * time.Millisecond
+	cfg.MaxRetransmit = 3
+
+	bh := &blackholeConn{die: make(chan struct{})}
+	s := NewSessionWithID(bh, cfg, 0xCAFE)
+	defer s.Close()
+
+	s.writeControlFrameNonBlocking(writeFrame{flag: FLG_NEW_SID, seq: 1, sid: 0xBEEF})
+	s.writeControlFrameNonBlocking(writeFrame{flag: FLG_RST, chID: 7})
+
+	deadline := time.Now().Add(3 * time.Second)
+	lr := s.getRecovery()
+	for time.Now().Before(deadline) {
+		lr.mu.Lock()
+		sentLen := len(lr.sent) - lr.sentHead
+		unacked := lr.unackedCount
+		inFlight := lr.bytesInFlight
+		ptoCnt := lr.ptoCount
+		lr.mu.Unlock()
+		if ptoCnt > uint(cfg.MaxRetransmit) && sentLen == 0 && unacked == 0 && inFlight == 0 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	t.Fatalf("blackholed control frames were not bounded/pruned: sent=%d unacked=%d inFlight=%d ptoCount=%d",
+		len(lr.sent)-lr.sentHead, lr.unackedCount, lr.bytesInFlight, lr.ptoCount)
+}
+
+// S3: UDP resumption from a changed source address must require a stateless Retry
+// cookie (anti-amplification / path validation) while legitimate clients resume cleanly.
+func TestV3_Audit_S3_UDPResumption_ChangedAddrRequiresRetry(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.AllowConnectionResumption = true
+	cfg.ConnectionResumeTimeout = 3 * time.Second
+	cfg.StatelessRetry = RetryAuto
+	cfg.RetransmitTimeout = 30 * time.Millisecond
+
+	pconn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := ListenPacket(pconn, 1400, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvCh := make(chan *Session, 1)
+	go func() {
+		if s, err := ln.Accept(); err == nil {
+			srvCh <- s
+		}
+	}()
+
+	_, cliPriv, _ := ed25519.GenerateKey(rand.Reader)
+	raw1, err := net.Dial("udp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Dialer{Config: cfg, PrivateKey: cliPriv}
+	cli, err := d.Dial(raw1)
+	if err != nil {
+		raw1.Close()
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	srv := <-srvCh
+	defer srv.Close()
+
+	origRemote := srv.RemoteAddr().String()
+
+	// Different UDP socket (simulating spoofed victim address) sends validly signed
+	// resumption Init WITHOUT a Retry token: server must respond ONLY with 45B PKT_RETRY
+	// and MUST NOT switch the active session's peer address.
+	spoofSock, err := net.Dial("udp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spoofSock.Close()
+
+	resumeInit, err := BuildInitiatorHandshake(cli.ID(), 1, cliPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spoofSock.Write(resumeInit); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = spoofSock.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	reply := make([]byte, 512)
+	n, err := spoofSock.Read(reply)
+	if err != nil {
+		t.Fatalf("expected 45-byte PKT_RETRY on changed-address resumption, got err=%v", err)
+	}
+	if n != longHeaderLen+retryPayloadLen || reply[0] != longPktRetry {
+		t.Fatalf("expected 45B PKT_RETRY, got %d bytes type=0x%02x", n, reply[0])
+	}
+	if gotRemote := srv.RemoteAddr().String(); gotRemote != origRemote {
+		t.Fatalf("unvalidated resumption hijacked peer address: got %s want %s", gotRemote, origRemote)
+	}
+
+	// Legitimate client resuming from a new UDP port transparently completes the Retry
+	// challenge and exchanges data on the new path.
+	raw2, err := net.Dial("udp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Resume(raw2); err != nil {
+		raw2.Close()
+		t.Fatalf("legitimate changed-addr UDP Resume failed: %v", err)
+	}
+
+	chCli, _ := cli.OpenChannel("s3ok")
+	chSrv, _ := srv.OpenChannel("s3ok")
+	msg := []byte("resumed-after-path-validation")
+	go func() { _, _ = chCli.Write(msg) }()
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(chSrv, got); err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("post-resume data transfer failed: got=%q err=%v", got, err)
+	}
+}
+
+// S4a: Each Retry token must be strictly single-use; replaying a valid Retry token
+// within its TTL window must be rejected without allocating a second session.
+func TestV3_Audit_S4a_RetryTokenSingleUse(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cfg := DefaultConfig()
+	cfg.StatelessRetry = RetryAlways
+	cfg.MaxSessions = 16
+
+	pconn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := ListenPacket(pconn, 1400, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var accepted []*Session
+	var mu sync.Mutex
+	doneAcc := make(chan struct{})
+	go func() {
+		defer close(doneAcc)
+		for {
+			s, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			accepted = append(accepted, s)
+			mu.Unlock()
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		<-doneAcc
+		mu.Lock()
+		for _, s := range accepted {
+			_ = s.Close()
+		}
+		mu.Unlock()
+	}()
+
+	sock, err := net.Dial("udp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	init0, _, rnd0, err := buildInitiatorHandshakeWithKey(0, 0, priv, CipherAuto, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sock.Write(init0); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = sock.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	buf := make([]byte, 512)
+	n, err := sock.Read(buf)
+	if err != nil || n != longHeaderLen+retryPayloadLen || buf[0] != longPktRetry {
+		t.Fatalf("expected PKT_RETRY, got n=%d type=0x%02x err=%v", n, buf[0], err)
+	}
+	echoRnd, tok, ok := parseRetryPacket(buf[longHeaderLen:n])
+	if !ok || !bytes.Equal(echoRnd[:], rnd0[:8]) {
+		t.Fatal("invalid PKT_RETRY payload")
+	}
+	tokCopy := append([]byte(nil), tok...)
+
+	// First use of token: must succeed and establish 1 session.
+	init1, _, _, err := buildInitiatorHandshakeWithKey(0, 0, priv, CipherAuto, tokCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sock.Write(init1); err != nil {
+		t.Fatal(err)
+	}
+	n, err = sock.Read(buf)
+	if err != nil || n != longHeaderLen+ResponderPayloadLen || buf[0] != longPktHandshakeResp {
+		t.Fatalf("first Retry token use failed: n=%d type=0x%02x err=%v", n, buf[0], err)
+	}
+
+	// Second use (replay) of the exact same token: must be rejected!
+	initReplay, _, _, err := buildInitiatorHandshakeWithKey(0, 0, priv, CipherAuto, tokCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sock.Write(initReplay); err != nil {
+		t.Fatal(err)
+	}
+	_ = sock.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	for {
+		n, err = sock.Read(buf)
+		if err != nil {
+			break // expected timeout
+		}
+		if n >= longHeaderLen && buf[0] == longPktHandshakeResp {
+			t.Fatal("replayed Retry token unexpectedly produced a second PKT_HANDSHAKE_RESP")
+		}
+	}
+
+	if cnt := ln.activeSessionCount(); cnt != 1 {
+		t.Fatalf("replayed Retry token allocated extra session: active=%d want 1", cnt)
+	}
+}
+
+// S5: Peer RETIRE_SESSION_ID floods must be rate-limited without goroutine explosion.
+func TestV3_Audit_S5_RetireSIDFloodRateLimited(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.SessionIDPoolSize = 4
+
+	_, srv, cli, cleanup := createUDPSessionPair(t, 1400, cfg)
+	defer cleanup()
+	_ = cli
+
+	baseG := runtime.NumGoroutine()
+	for i := 0; i < 300; i++ {
+		srv.onRetireSessionID(uint64(i))
+	}
+
+	srv.sidMgr.mu.RLock()
+	cnt := srv.sidMgr.retireWinCnt
+	srv.sidMgr.mu.RUnlock()
+	if cnt > maxSIDRetiresPerSec {
+		t.Fatalf("RETIRE_SESSION_ID rate limit exceeded: count=%d max=%d", cnt, maxSIDRetiresPerSec)
+	}
+	if fb := srv.ctrlFallbackActive.Load(); fb > maxCtrlFallbackGoroutines {
+		t.Fatalf("ctrlFallbackActive exceeded cap: %d > %d", fb, maxCtrlFallbackGoroutines)
+	}
+	if curG := runtime.NumGoroutine(); curG > baseG+maxCtrlFallbackGoroutines+8 {
+		t.Fatalf("goroutine spike during RETIRE_SESSION_ID flood: base=%d now=%d", baseG, curG)
+	}
+}
+
+// S6: Key Phase monotonicity (out-of-order PN cannot promote keys), peer Key Phase
+// rate limiting, and AEAD decryption failure limit enforcement.
+func TestV3_Audit_S6_KeyPhaseFloodAndMonotonicity(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	// 1. Unit check: out-of-order PN with flipped KeyPhase cannot promote rxCur
+	cPriv, _ := generateEphemeralX25519()
+	sPriv, _ := generateEphemeralX25519()
+	transcript := sha256.Sum256([]byte("s6-test"))
+	cCrypto, err := newPacketCrypto(CipherAES128GCM, cPriv, sPriv.PublicKey().Bytes(), transcript[:], true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sCrypto, err := newPacketCrypto(CipherAES128GCM, sPriv, cPriv.PublicKey().Bytes(), transcript[:], false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makePkt := func(pc *packetCrypto, pn uint64) []byte {
+		plain := []byte{frameTypePing, 1, 2, 3, 4}
+		buf := make([]byte, ShortHeaderBaseLen+4+len(plain)+AEADTagSize)
+		buf[0] = shortFlagBase | 3
+		binary.BigEndian.PutUint64(buf[1:9], 0x1234)
+		putPacketNumber(buf[ShortHeaderBaseLen:], pn, 4)
+		copy(buf[ShortHeaderBaseLen+4:], plain)
+		return pc.sealAndProtect(buf, ShortHeaderBaseLen, 4, len(plain), pn)
+	}
+
+	// Deliver PN=10 first so largest=10
+	if _, _, err := sCrypto.unprotectAndOpen(makePkt(cCrypto, 10), ShortHeaderBaseLen); err != nil {
+		t.Fatalf("PN=10 open failed: %v", err)
+	}
+	// Client updates key phase and sends stale out-of-order PN=5
+	if err := cCrypto.initiateKeyUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sCrypto.unprotectAndOpen(makePkt(cCrypto, 5), ShortHeaderBaseLen); err == nil {
+		t.Fatal("stale PN=5 should NOT be allowed to promote Key Phase")
+	}
+	sCrypto.rxMu.Lock()
+	genAfterStale := sCrypto.rxCur.gen
+	sCrypto.rxMu.Unlock()
+	if genAfterStale != 0 {
+		t.Fatalf("stale PN promoted rxCur.gen to %d", genAfterStale)
+	}
+
+	// 2. Unit check: rapid Key Phase flood (> maxKeyUpdatesPerSec in 1s) hits ErrKeyUpdateRateLimit
+	pn := uint64(11)
+	hitLimit := false
+	for i := 0; i < maxKeyUpdatesPerSec+2; i++ {
+		if i > 0 {
+			if err := cCrypto.initiateKeyUpdate(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, _, err := sCrypto.unprotectAndOpen(makePkt(cCrypto, pn), ShortHeaderBaseLen)
+		pn++
+		if errors.Is(err, ErrKeyUpdateRateLimit) {
+			hitLimit = true
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected error at key update %d: %v", i, err)
+		}
+	}
+	if !hitLimit {
+		t.Fatal("expected ErrKeyUpdateRateLimit on rapid peer key phase flood")
+	}
+
+	// 3. Unit check: AEAD integrity failure limit triggers ErrIntegrityLimitExceeded
+	sCrypto.rxDecryptFailures.Store(maxDecryptFailures)
+	tampered := makePkt(cCrypto, pn+100)
+	tampered[len(tampered)-1] ^= 0xFF
+	if _, _, err := sCrypto.unprotectAndOpen(tampered, ShortHeaderBaseLen); !errors.Is(err, ErrIntegrityLimitExceeded) {
+		t.Fatalf("expected ErrIntegrityLimitExceeded, got %v", err)
+	}
+
+	// 4. End-to-end: rapid Key Phase flood closes receiver session immediately
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	_, srv, cli, cleanup := createUDPSessionPair(t, 1400, cfg)
+	defer cleanup()
+
+	for i := 0; i < maxKeyUpdatesPerSec+3; i++ {
+		_ = cli.crypto.initiateKeyUpdate()
+		cli.writeControlFrameNonBlocking(writeFrame{flag: FLG_PING, chID: uint32(i + 1)})
+		time.Sleep(8 * time.Millisecond)
+	}
+	select {
+	case <-srv.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("receiver session did not close on peer Key Phase flood")
+	}
+}
+
+// S7: Static server Ed25519 PrivateKey enables strict client-side VerifyPeerKey server pinning
+// across both TCP (Listen) and UDP (ListenPacket).
+func TestV3_Audit_S7_StaticServerKeyPinning(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	srvPub, srvPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pinCheck := func(expected ed25519.PublicKey) func(ed25519.PublicKey) error {
+		return func(got ed25519.PublicKey) error {
+			if !bytes.Equal(got, expected) {
+				return ErrPeerKeyRejected
+			}
+			return nil
+		}
+	}
+
+	// Test TCP Listen
+	rawTCP, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpCfg := DefaultConfig()
+	tcpCfg.PrivateKey = srvPriv
+	tcpLn, err := Listen(rawTCP, tcpCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
+	go func() {
+		for {
+			s, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = s.Close()
+		}
+	}()
+
+	// Matching pinned key succeeds
+	c1, err := net.Dial("tcp", tcpLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgGood := DefaultConfig()
+	cfgGood.VerifyPeerKey = pinCheck(srvPub)
+	s1, err := DialConfig(c1, cfgGood)
+	if err != nil {
+		c1.Close()
+		t.Fatalf("TCP pinned server key failed: %v", err)
+	}
+	_ = s1.Close()
+
+	// Mismatched pinned key fails with ErrPeerKeyRejected
+	c2, err := net.Dial("tcp", tcpLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgBad := DefaultConfig()
+	cfgBad.VerifyPeerKey = pinCheck(wrongPub)
+	if s2, err := DialConfig(c2, cfgBad); !errors.Is(err, ErrPeerKeyRejected) {
+		if s2 != nil {
+			_ = s2.Close()
+		}
+		c2.Close()
+		t.Fatalf("TCP mismatched key expected ErrPeerKeyRejected, got %v", err)
+	}
+	c2.Close()
+
+	// Test UDP ListenPacket
+	rawUDP, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpCfg := DefaultConfig()
+	udpCfg.PrivateKey = srvPriv
+	udpLn, err := ListenPacket(rawUDP, 1400, udpCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpLn.Close()
+
+	go func() {
+		for {
+			s, err := udpLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = s.Close()
+		}
+	}()
+
+	u1, err := net.Dial("udp", udpLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	su1, err := DialConfig(u1, cfgGood)
+	if err != nil {
+		u1.Close()
+		t.Fatalf("UDP pinned server key failed: %v", err)
+	}
+	_ = su1.Close()
+
+	u2, err := net.Dial("udp", udpLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if su2, err := DialConfig(u2, cfgBad); !errors.Is(err, ErrPeerKeyRejected) {
+		if su2 != nil {
+			_ = su2.Close()
+		}
+		u2.Close()
+		t.Fatalf("UDP mismatched key expected ErrPeerKeyRejected, got %v", err)
+	}
+	u2.Close()
+}
+
+// S8: Stray, corrupted, or forged UDP datagrams arriving during client handshake
+// must be ignored rather than aborting Dial().
+func TestV3_Audit_S8_StrayUDPDatagramsDuringHandshake(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	pconn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := ListenPacket(pconn, 1400, DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvReady := make(chan *Session, 1)
+	go func() {
+		if s, err := ln.Accept(); err == nil {
+			srvReady <- s
+		}
+	}()
+
+	// Local UDP relay that injects stray/garbage/forged packets right before forwarding
+	// the real server PKT_HANDSHAKE_RESP to the client.
+	relay, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	srvSock, err := net.Dial("udp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvSock.Close()
+
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		buf := make([]byte, 2048)
+		n, cliAddr, err := relay.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		// 1. Inject random garbage datagram
+		_, _ = relay.WriteTo([]byte("STRAY-GARBAGE-PACKET"), cliAddr)
+		// 2. Inject stray short-header datagram
+		shortPkt := make([]byte, 48)
+		shortPkt[0] = shortFlagBase
+		_, _ = relay.WriteTo(shortPkt, cliAddr)
+		// 3. Inject forged PKT_RETRY with wrong echoRandom
+		var fakeTok [retryTokenLen]byte
+		badRetry := buildRetryPacket([]byte{1, 2, 3, 4, 5, 6, 7, 8}, &fakeTok)
+		_, _ = relay.WriteTo(badRetry[:], cliAddr)
+
+		// Forward real Init to server and get real Resp
+		if _, err := srvSock.Write(buf[:n]); err != nil {
+			return
+		}
+		rn, err := srvSock.Read(buf)
+		if err != nil {
+			return
+		}
+		// 4. Inject a tampered PKT_HANDSHAKE_RESP (bad Ed25519 signature) right before real one
+		tampered := append([]byte(nil), buf[:rn]...)
+		tampered[len(tampered)-1] ^= 0xFF
+		_, _ = relay.WriteTo(tampered, cliAddr)
+
+		// 5. Deliver the authentic PKT_HANDSHAKE_RESP
+		_, _ = relay.WriteTo(buf[:rn], cliAddr)
+	}()
+
+	cliConn, err := net.Dial("udp", relay.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := Dial(cliConn)
+	if err != nil {
+		cliConn.Close()
+		t.Fatalf("Dial failed despite valid response following stray UDP datagrams: %v", err)
+	}
+	<-relayDone
+	srv := <-srvReady
+	_ = cli.Close()
+	_ = srv.Close()
+}
+
+// S9: Multi-channel receive flood must obey the session-wide recvBuffered cap
+// and return recvBuffered back to exactly 0 once channels are read or closed.
+func TestV3_Audit_S9_SessionWideRecvBufferCap(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	cfg := DefaultConfig()
+	cfg.KeepAlive = false
+	cfg.InitialStreamWindow = 32 * 1024
+	cfg.InitialSessionWindow = 64 * 1024 // maxSessionRecvBytes = 128 KiB
+	cfg.MaxFrameDataSize = 8 * 1024
+
+	s := NewSession(c1, cfg)
+	defer s.Close()
+
+	capBytes := s.maxSessionRecvBytes()
+	if capBytes != 128*1024 {
+		t.Fatalf("unexpected maxSessionRecvBytes=%d want 131072", capBytes)
+	}
+
+	const numCh = 20
+	chans := make([]*Channel, numCh)
+	for i := 0; i < numCh; i++ {
+		lbl := string([]byte{'c', 'h', byte('a' + i)})
+		ch, err := s.OpenChannel(lbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chans[i] = ch
+	}
+
+	// Attempt to feed 20 * 16 KiB = 320 KiB without reading: cap must reject past 128 KiB!
+	rejected := 0
+	for _, ch := range chans {
+		for k := 0; k < 2; k++ {
+			p := defaultAllocator.Get(8 * 1024)
+			if err := ch.feed(p); err != nil {
+				_ = defaultAllocator.Put(p)
+				rejected++
+			}
+		}
+	}
+	if rejected == 0 {
+		t.Fatal("expected session-wide receive cap to reject excess frames across channels")
+	}
+	if got := s.recvBuffered.Load(); got > capBytes {
+		t.Fatalf("session recvBuffered exceeded cap: got=%d cap=%d", got, capBytes)
+	}
+
+	// Drain half by reading, close the rest: recvBuffered must drop to EXACTLY 0.
+	readBuf := make([]byte, 8*1024)
+	for i := 0; i < numCh; i++ {
+		if i < 4 && chans[i].ringBytes.Load() > 0 {
+			for chans[i].ringBytes.Load() > 0 {
+				if _, err := chans[i].Read(readBuf); err != nil {
+					break
+				}
+			}
+		}
+		_ = chans[i].Close()
+	}
+	_ = s.Close()
+
+	if rem := s.recvBuffered.Load(); rem != 0 {
+		t.Fatalf("session recvBuffered leaked after drain/close: %d", rem)
+	}
+}
+
+// S10: Non-cumulative window updates (cumOffset==0 && delta>0) must not inflate credits,
+// and varint delta > MaxUint32 in an authenticated frame must close the session.
+func TestV3_Audit_S10_WindowUpdateCumOffsetAndOverflow(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	_, srv, cli, cleanup := createUDPSessionPair(t, 1400, cfg)
+	defer cleanup()
+
+	chCli, _ := cli.OpenChannel("s10")
+	// Drain half the credits
+	if !chCli.flow.TryDeduct(16384) {
+		t.Fatal("TryDeduct failed")
+	}
+	if !cli.flow.TryDeduct(16384) {
+		t.Fatal("session TryDeduct failed")
+	}
+	beforeStream := chCli.flow.sendCredits.Load()
+	beforeSess := cli.flow.sendCredits.Load()
+
+	// Legacy credit-only (cumOffset == 0, delta > 0) must be ignored
+	chCli.flow.OnWindowUpdate(16384, 0)
+	cli.flow.OnWindowUpdate(16384, 0)
+	if chCli.flow.sendCredits.Load() != beforeStream || cli.flow.sendCredits.Load() != beforeSess {
+		t.Fatalf("cumOffset==0 update inflated credits: stream %d->%d sess %d->%d",
+			beforeStream, chCli.flow.sendCredits.Load(), beforeSess, cli.flow.sendCredits.Load())
+	}
+
+	// Authenticated frameTypeMaxData with delta > math.MaxUint32 must close peer session
+	var payload []byte
+	payload = append(payload, frameTypeMaxData)
+	payload = appendVarint(payload, uint64(math.MaxUint32)+1)
+	payload = appendVarint(payload, 1024)
+	pn := cli.writer.txPN.Add(1) - 1
+	wire := sealTestPacket(cli.crypto, cli.ID(), pn, payload)
+	if _, err := cli.getConn().Write(wire); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-srv.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer did not close on authenticated MAX_DATA delta > MaxUint32")
+	}
+}
+
+// S11: Replay window spans 4096 packets, baseMasterSecret ratchets forward on resumption,
+// and Session.Close() zeroizes retained secrets.
+func TestV3_Audit_S11_ReplayWindow4096_And_Zeroize(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var rw replayWindow
+	rw.record(5000)
+	if !rw.check(5000 - 4095) {
+		t.Fatal("PN 4095 packets behind largest should be accepted in 4096-bit window")
+	}
+	rw.record(5000 - 4095)
+	if rw.check(5000 - 4095) {
+		t.Fatal("duplicate PN inside 4096-bit window should be rejected")
+	}
+	if rw.check(5000 - 4096) {
+		t.Fatal("PN 4096 packets behind largest should be rejected")
+	}
+
+	// Verify baseMasterSecret ratchets on resumption and zeroes on Close()
+	cPriv, _ := generateEphemeralX25519()
+	sPriv, _ := generateEphemeralX25519()
+	tHash := sha256.Sum256([]byte("s11-init"))
+	pc, err := newPacketCrypto(CipherAES128GCM, cPriv, sPriv.PublicKey().Bytes(), tHash[:], true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origBase := pc.baseMasterSecret
+
+	cPriv2, _ := generateEphemeralX25519()
+	sPriv2, _ := generateEphemeralX25519()
+	rHash := sha256.Sum256([]byte("s11-resume"))
+	if err := pc.rekeyOnResumption(cPriv2, sPriv2.PublicKey().Bytes(), rHash[:], 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if pc.baseMasterSecret == origBase {
+		t.Fatal("baseMasterSecret did not ratchet forward on rekeyOnResumption")
+	}
+
+	pc.zeroize()
+	var zeros [32]byte
+	if pc.baseMasterSecret != zeros {
+		t.Fatal("baseMasterSecret not zeroized")
+	}
+	if pc.txCur.Load().secret != zeros {
+		t.Fatal("txCur.secret not zeroized")
+	}
+	if pc.rxCur.secret != zeros {
+		t.Fatal("rxCur.secret not zeroized")
 	}
 }

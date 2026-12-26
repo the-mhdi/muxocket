@@ -192,23 +192,24 @@ func (sf *StreamFlow) OnWindowUpdate(delta uint32, cumOffset uint64) {
 		sf.SendCurrentUpdate()
 		return
 	}
-	if cumOffset > 0 {
-		sent := sf.totalDeducted.Load()
-		if cumOffset > sent {
-			cumOffset = sent
+	if cumOffset == 0 {
+		// Protocol v3 always sends monotonic cumulative offsets; reject credit-only updates.
+		return
+	}
+	sent := sf.totalDeducted.Load()
+	if cumOffset > sent {
+		cumOffset = sent
+	}
+	for {
+		prev := sf.peerConsumed.Load()
+		if cumOffset <= prev {
+			return
 		}
-		for {
-			prev := sf.peerConsumed.Load()
-			if cumOffset <= prev {
-				return
-			}
-			if sf.peerConsumed.CompareAndSwap(prev, cumOffset) {
-				sf.addCreditsClamped(cumOffset - prev)
-				return
-			}
+		if sf.peerConsumed.CompareAndSwap(prev, cumOffset) {
+			sf.addCreditsClamped(cumOffset - prev)
+			return
 		}
 	}
-	sf.addCreditsClamped(uint64(delta))
 }
 
 func (sf *StreamFlow) WakeWriter() {
@@ -358,23 +359,24 @@ func (sf *SessionFlow) OnWindowUpdate(delta uint32, cumOffset uint64) {
 		sf.SendCurrentUpdate()
 		return
 	}
-	if cumOffset > 0 {
-		sent := sf.totalDeducted.Load()
-		if cumOffset > sent {
-			cumOffset = sent
+	if cumOffset == 0 {
+		// Protocol v3 always sends monotonic cumulative offsets; reject credit-only updates.
+		return
+	}
+	sent := sf.totalDeducted.Load()
+	if cumOffset > sent {
+		cumOffset = sent
+	}
+	for {
+		prev := sf.peerConsumed.Load()
+		if cumOffset <= prev {
+			return
 		}
-		for {
-			prev := sf.peerConsumed.Load()
-			if cumOffset <= prev {
-				return
-			}
-			if sf.peerConsumed.CompareAndSwap(prev, cumOffset) {
-				sf.addCreditsClamped(cumOffset - prev)
-				return
-			}
+		if sf.peerConsumed.CompareAndSwap(prev, cumOffset) {
+			sf.addCreditsClamped(cumOffset - prev)
+			return
 		}
 	}
-	sf.addCreditsClamped(uint64(delta))
 }
 
 func (sf *SessionFlow) OnRead(n int32) {

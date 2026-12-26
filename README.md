@@ -9,7 +9,8 @@ semantics while staying completely transport-agnostic:
   coalesced behind one 10–15 byte header)
 - **Mandatory AEAD encryption + Header Protection** on every handshaked packet
   (negotiable `AES-128-GCM` or `ChaCha20-Poly1305`, ephemeral X25519 PFS,
-  RFC 9001 Key Phase updates, and 1024-packet anti-replay window)
+  RFC 9001 Key Phase updates with rate limiting & monotonicity, and a
+  4096-packet anti-replay window)
 - **Full frame authentication:** `DATA`, `FIN`, `ACK`, `UPD`, `RST`, `PING`,
   `PONG`, `GOAWAY`, `NEW_SESSION_ID`, and `RETIRE_SESSION_ID` are all
   encrypted and authenticated by the packet AEAD
@@ -18,8 +19,9 @@ semantics while staying completely transport-agnostic:
   probes, selectable **CUBIC** (default) or **BBR**, and token-bucket packet
   pacing
 - **Stateless DoS & session-table protection:** transport-agnostic adaptive
-  HMAC Retry cookies (`RetryAuto` / `RetryAlways` / `RetryNever`) with
-  0.25× anti-amplification and a hard `MaxSessions` cap
+  single-use HMAC Retry cookies (`RetryAuto` / `RetryAlways` / `RetryNever`)
+  with 0.25× anti-amplification, changed-address UDP resumption validation,
+  64-shard `SessionID` routing, and a hard `MaxSessions` cap
 - **Rotating Session IDs:** server-issued uncorrelated 64-bit Session ID pools
   with automatic unlinkable rotation across resumptions/migrations, manual
   `RotateSessionID()`, and optional packet-count auto-rotation
@@ -84,8 +86,9 @@ ephemeral X25519 shared secret and the SHA-256 handshake transcript hash.
 
 > **Identity verification:** ephemeral keys provide confidentiality, integrity,
 > and forward secrecy by default. To prevent active on-path MITM on the initial
-> handshake, set `Config.VerifyPeerKey` on `Dialer` and/or `Listener` to pin or
-> validate peer Ed25519 public keys (or supply a static `Dialer.PrivateKey`).
+> handshake, configure a static server identity key via `Config.PrivateKey` on
+> `Listen`/`ListenPacket` and pin it with `Config.VerifyPeerKey` on `Dialer`
+> (and optionally set `Dialer.PrivateKey` + server `VerifyPeerKey` for mutual auth).
 
 ### Resumption & Rotating Session IDs
 
@@ -200,6 +203,7 @@ fmt.Println(string(reply))
 | field | default | notes |
 |---|---|---|
 | `CipherSuite` | `CipherAuto` | `CipherAuto`, `CipherAES128GCM`, `CipherChaCha20Poly1305` |
+| `PrivateKey` | `nil` | optional static server Ed25519 key for `Listen`/`ListenPacket` (enables client `VerifyPeerKey` pinning) |
 | `VerifyPeerKey` | `nil` | optional `func(ed25519.PublicKey) error` peer identity hook |
 | `CongestionControl` | `CongestionDefault` | `CongestionCUBIC` when `Reliability=true`, `CongestionBBR`, or `CongestionNone` |
 | `StatelessRetry` | `RetryAuto` | `RetryAuto` (1-RTT normal, stateless HMAC cookie under load), `RetryAlways`, `RetryNever` |
@@ -207,7 +211,7 @@ fmt.Println(string(reply))
 | `MaxSessions` | `4096` | hard session-table cap on `Listen` and `ListenPacket` |
 | `SessionIDPoolSize` | `4` | spare uncorrelated 64-bit Session IDs issued per session (up to 8) |
 | `SessionIDRotatePackets` | `0` | auto-rotate Session ID every N TX packets (`0` = on-resume & manual only) |
-| `MaxFrameDataSize` | 32 KiB | max payload per frame (listener decides; capped to `MTU-48` on datagrams) |
+| `MaxFrameDataSize` | 16 KiB | max payload per frame (listener decides; capped to `MTU-48` on datagrams) |
 | `InitialStreamWindow` / `InitialSessionWindow` | 1 MiB / 4 MiB | flow-control credit (listener decides) |
 | `MaxWriteBufferSize` | `32` | write queue depth, in frames |
 | `KeepAlive`, `KeepAliveInterval`, `KeepAliveTimeout` | on, 5 s, 30 s | PING/PONG; dead transports are detected |

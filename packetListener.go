@@ -2,7 +2,6 @@ package muxocket
 
 import (
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -75,6 +74,15 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 	} else {
 		cfg = DefaultConfig()
 	}
+	var serverPriv ed25519.PrivateKey
+	if cfg.PrivateKey != nil {
+		if len(cfg.PrivateKey) != ed25519.PrivateKeySize {
+			return nil, errors.New("muxocket: invalid ed25519 private key")
+		}
+		serverPriv = make(ed25519.PrivateKey, ed25519.PrivateKeySize)
+		copy(serverPriv, cfg.PrivateKey)
+		cfg.PrivateKey = nil
+	}
 	if MTU > FrameHeaderLen {
 		if maxData := uint32(MTU - FrameHeaderLen); cfg.MaxFrameDataSize == 0 || cfg.MaxFrameDataSize > maxData {
 			cfg.MaxFrameDataSize = maxData
@@ -114,6 +122,7 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 		pconn:                     packetConn,
 		udpConn:                   udpConn,
 		sessionConfig:             cfg,
+		serverPrivKey:             serverPriv,
 		handshakeTimeout:          10 * time.Second,
 		AllowConnectionResumption: true,
 		TransparentResumption:     true,
@@ -121,9 +130,9 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 		maxSessions:               maxSess,
 		retry:                     newRetryManager(cfg.StatelessRetry, retryThresh),
 		sessions:                  make(map[uint64]*activeSession),
-		peerConns:                 make(map[uint64]*packetSubConn),
 		acceptChan:                make(chan *Session, 64),
 		handshakeSem:              make(chan struct{}, maxConcurrentPacketHandshakes),
+		resumeSem:                 make(chan struct{}, maxConcurrentPacketResumes),
 		acceptDone:                make(chan struct{}),
 		mtu:                       MTU,
 		die:                       make(chan struct{}),
@@ -161,42 +170,41 @@ func (ln *Listener) writeRawPacket(b []byte, raddr net.Addr, uap netip.AddrPort)
 }
 
 func (ln *Listener) swapActiveSessionSubConn(as *activeSession, newSub *packetSubConn) (prev *packetSubConn, ok bool) {
-	ln.mu.RLock()
+	ln.mu.Lock()
 	if ln.closed.Load() || as.forgotten {
-		ln.mu.RUnlock()
+		ln.mu.Unlock()
 		return nil, false
 	}
-	ln.peerMu.Lock()
 	prev = as.subConn
 	as.subConn = newSub
 	for _, sid := range as.sids {
-		ln.peerConns[sid] = newSub
+		ln.setPeerConn(sid, newSub)
 	}
-	ln.peerMu.Unlock()
-	ln.mu.RUnlock()
+	ln.mu.Unlock()
 	return prev, true
 }
 
 func (ln *Listener) restoreActiveSessionSubConn(as *activeSession, failed, prev *packetSubConn) {
-	ln.mu.RLock()
-	ln.peerMu.Lock()
+	ln.mu.Lock()
 	if as.subConn == failed {
 		as.subConn = prev
 		for _, sid := range as.sids {
-			if ln.peerConns[sid] == failed {
-				if prev != nil && !prev.closed.Load() {
-					ln.peerConns[sid] = prev
-				} else {
-					delete(ln.peerConns, sid)
+			if prev != nil && !prev.closed.Load() {
+				sh := &ln.peerShards[sid&(peerConnShardCount-1)]
+				sh.mu.Lock()
+				if sh.conns != nil && sh.conns[sid] == failed {
+					sh.conns[sid] = prev
 				}
+				sh.mu.Unlock()
+			} else {
+				ln.deletePeerConnIf(sid, failed)
 			}
 		}
 	}
-	ln.peerMu.Unlock()
-	ln.mu.RUnlock()
+	ln.mu.Unlock()
 }
 
-func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAddrPort netip.AddrPort) {
+func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAddrPort netip.AddrPort, releaseResources func()) {
 	if ln.closed.Load() {
 		return
 	}
@@ -209,7 +217,7 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 
 	// Step 2: Stateless DoS & MaxSessions gate for fresh (non-resumption) sessions.
 	if parsedMsg.SessionID == 0 {
-		if ln.isAtMaxSessions() {
+		if ln.isAtMaxSessions() || (cap(ln.acceptChan) > 0 && len(ln.acceptChan) >= cap(ln.acceptChan)) {
 			return
 		}
 		if ln.retry != nil {
@@ -238,19 +246,39 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 		return
 	}
 
+	reqAddrDigest := computeAddrDigest(raddr, udpAddrPort)
+
 	if isResumption {
 		activeSess.resumeMu.Lock()
-		defer activeSess.resumeMu.Unlock()
 
 		if activeSess.session.isClosed() || ln.closed.Load() {
+			activeSess.resumeMu.Unlock()
 			return
 		}
 		if uint32(parsedMsg.Nonce) <= activeSess.nonce.Load() {
+			activeSess.resumeMu.Unlock()
 			return
+		}
+
+		// Anti-amplification / path-validation gate: require a single-use stateless Retry
+		// cookie whenever UDP/datagram resumption arrives from a changed peer address.
+		if reqAddrDigest != activeSess.addrDigest && ln.retry != nil && ln.retry.mode != RetryNever {
+			if len(parsedMsg.RetryToken) == 0 {
+				tok := ln.retry.issueToken(raddr, udpAddrPort)
+				retryPkt := buildRetryPacket(parsedMsg.Random[:8], &tok)
+				_ = ln.writeRawPacket(retryPkt[:], raddr, udpAddrPort)
+				activeSess.resumeMu.Unlock()
+				return
+			}
+			if !ln.retry.verifyToken(parsedMsg.RetryToken, raddr, udpAddrPort) {
+				activeSess.resumeMu.Unlock()
+				return
+			}
 		}
 
 		ephPriv, err := generateEphemeralX25519()
 		if err != nil {
+			activeSess.resumeMu.Unlock()
 			return
 		}
 		suite := activeSess.session.CipherSuite()
@@ -266,36 +294,52 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 			payload,
 		)
 		if err != nil {
+			activeSess.resumeMu.Unlock()
 			return
 		}
 
 		newSub := newSessionPacketSubConn(ln, parsedMsg.SessionID, raddr, udpAddrPort)
 		prevSub, ok := ln.swapActiveSessionSubConn(activeSess, newSub)
 		if !ok {
+			activeSess.resumeMu.Unlock()
 			_ = newSub.Close()
 			return
 		}
+		prevWriter := activeSess.session.writer.swapConn(nil)
 		if _, err := newSub.Write(res); err != nil {
+			if prevWriter != nil {
+				activeSess.session.writer.alterConn(prevWriter)
+			}
 			ln.restoreActiveSessionSubConn(activeSess, newSub, prevSub)
+			activeSess.resumeMu.Unlock()
 			_ = newSub.Close()
 			return
 		}
 
 		keysHash := computeKeysTranscript(payload, res[longHeaderLen:longHeaderLen+responderSignedFieldsLen])
 		if err := activeSess.session.crypto.rekeyOnResumption(ephPriv, parsedMsg.EphemeralX25519Pub[:], keysHash[:], parsedMsg.Nonce, false); err != nil {
+			if prevWriter != nil {
+				activeSess.session.writer.alterConn(prevWriter)
+			}
 			ln.restoreActiveSessionSubConn(activeSess, newSub, prevSub)
+			activeSess.resumeMu.Unlock()
 			_ = newSub.Close()
 			return
 		}
 
+		activeSess.addrDigest = reqAddrDigest
 		activeSess.session.onPeerUsedSessionID(parsedMsg.SessionID)
 		activeSess.nonce.Store(uint32(parsedMsg.Nonce))
 		ln.resumeSession(activeSess, newSub)
+		activeSess.resumeMu.Unlock()
 
+		if releaseResources != nil {
+			releaseResources()
+		}
 		if ln.TransparentResumption {
 			return
 		}
-		timer := time.NewTimer(ln.handshakeTimeout)
+		timer := time.NewTimer(ln.acceptEnqueueTimeout())
 		defer timer.Stop()
 		select {
 		case <-ln.die:
@@ -316,7 +360,7 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 	}
 
 	sid := ln.nextSessionID()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := ln.responderPrivateKey()
 	if err != nil {
 		return
 	}
@@ -338,16 +382,12 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 
 	sub := newSessionPacketSubConn(ln, sid, raddr, udpAddrPort)
 
-	// Register peerConns[sid] BEFORE sending PKT_HANDSHAKE_RESP so any immediate client 1-RTT packet
+	// Register peerShards[sid] BEFORE sending PKT_HANDSHAKE_RESP so any immediate client 1-RTT packet
 	// is queued cleanly, and send PKT_HANDSHAKE_RESP BEFORE newSession spawns writers (NEW_SESSION_ID).
-	ln.peerMu.Lock()
-	if ln.closed.Load() {
-		ln.peerMu.Unlock()
+	if !ln.setPeerConnIfOpen(sid, sub) {
 		_ = sub.Close()
 		return
 	}
-	ln.peerConns[sid] = sub
-	ln.peerMu.Unlock()
 
 	if _, err := sub.Write(res); err != nil {
 		_ = sub.Close()
@@ -355,7 +395,7 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 	}
 
 	s := newSession(sub, ln.effectiveSessionConfig(), sid, pc, true)
-	_, ok := ln.registerNewActiveSession(sid, s, parsedMsg.PublicKey, priv, sub)
+	_, ok := ln.registerNewActiveSession(sid, s, parsedMsg.PublicKey, priv, sub, reqAddrDigest)
 	if !ok {
 		_ = s.Close()
 		_ = sub.Close()
@@ -366,7 +406,12 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 		return
 	}
 
-	timer := time.NewTimer(ln.handshakeTimeout)
+	// Release handshake semaphore & datagram buffer BEFORE potentially blocking on Accept().
+	if releaseResources != nil {
+		releaseResources()
+	}
+
+	timer := time.NewTimer(ln.acceptEnqueueTimeout())
 	defer timer.Stop()
 	select {
 	case <-ln.die:
@@ -429,15 +474,27 @@ func (ln *Listener) packetReadLoop(MTU int) {
 		data := *pBuf
 
 		if isPacketHandshake(data) {
+			initSID := binary.BigEndian.Uint64(data[longHeaderLen : longHeaderLen+8])
+			sem := ln.handshakeSem
+			if initSID != 0 {
+				sem = ln.resumeSem
+			} else if ln.isAtMaxSessions() || (cap(ln.acceptChan) > 0 && len(ln.acceptChan) >= cap(ln.acceptChan)) {
+				_ = defaultAllocator.Put(pBuf)
+				continue
+			}
 			select {
-			case ln.handshakeSem <- struct{}{}:
-				go func(p *[]byte, ra net.Addr, uap netip.AddrPort) {
-					defer func() {
-						<-ln.handshakeSem
-						_ = defaultAllocator.Put(p)
-					}()
-					ln.handlePacketHandshake((*p)[longHeaderLen:], ra, uap)
-				}(pBuf, raddr, udpAddrPort)
+			case sem <- struct{}{}:
+				go func(p *[]byte, ra net.Addr, uap netip.AddrPort, s chan struct{}) {
+					var relOnce sync.Once
+					release := func() {
+						relOnce.Do(func() {
+							<-s
+							_ = defaultAllocator.Put(p)
+						})
+					}
+					defer release()
+					ln.handlePacketHandshake((*p)[longHeaderLen:], ra, uap, release)
+				}(pBuf, raddr, udpAddrPort, sem)
 			default:
 				_ = defaultAllocator.Put(pBuf)
 			}
@@ -455,9 +512,7 @@ func (ln *Listener) packetReadLoop(MTU int) {
 			continue
 		}
 
-		ln.peerMu.RLock()
-		subConn := ln.peerConns[sid]
-		ln.peerMu.RUnlock()
+		subConn := ln.getPeerConn(sid)
 
 		if subConn == nil || subConn.closed.Load() || subConn.feed(pBuf) != nil {
 			_ = defaultAllocator.Put(pBuf)
@@ -714,11 +769,7 @@ func (s *packetSubConn) Close() error {
 		close(s.die)
 
 		if s.ln != nil && s.sessionID != 0 {
-			s.ln.peerMu.Lock()
-			if s.ln.peerConns[s.sessionID] == s {
-				delete(s.ln.peerConns, s.sessionID)
-			}
-			s.ln.peerMu.Unlock()
+			s.ln.deletePeerConnIf(s.sessionID, s)
 		}
 
 		s.readMu.Lock()

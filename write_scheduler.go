@@ -19,6 +19,7 @@ type writeFrame struct {
 	length      uint32
 	chID        uint32
 	flag        uint8
+	retxCount   uint8 // control-frame retransmit attempt counter
 }
 
 type unackedFrame struct {
@@ -135,6 +136,20 @@ func (ws *writeScheduler) alterConn(conn io.Writer) {
 	case ws.connReady <- struct{}{}:
 	default:
 	}
+}
+
+func (ws *writeScheduler) swapConn(conn io.Writer) io.Writer {
+	ws.connMu.Lock()
+	prev := ws.conn
+	ws.conn = conn
+	ws.connMu.Unlock()
+	if conn != nil {
+		select {
+		case ws.connReady <- struct{}{}:
+		default:
+		}
+	}
+	return prev
 }
 
 func (ws *writeScheduler) currentConn() io.Writer {
@@ -433,11 +448,11 @@ func (ws *writeScheduler) flushPackets(writer io.Writer, frames []writeFrame, af
 							sp.addFrame(sentFrameRef{kind: sentFrameFin, ch: f.ch, uf: uf})
 						}
 					case FLG_RST:
-						sp.addFrame(sentFrameRef{kind: sentFrameRst, chID: f.chID})
+						sp.addFrame(sentFrameRef{kind: sentFrameRst, chID: f.chID, retxCount: f.retxCount})
 					case FLG_NEW_SID:
-						sp.addFrame(sentFrameRef{kind: sentFrameNewSID, seq: f.seq, sid: f.sid, retirePrior: f.retirePrior})
+						sp.addFrame(sentFrameRef{kind: sentFrameNewSID, seq: f.seq, sid: f.sid, retirePrior: f.retirePrior, retxCount: f.retxCount})
 					case FLG_RETIRE_SID:
-						sp.addFrame(sentFrameRef{kind: sentFrameRetireSID, seq: f.seq})
+						sp.addFrame(sentFrameRef{kind: sentFrameRetireSID, seq: f.seq, retxCount: f.retxCount})
 					}
 				}
 			}
@@ -472,8 +487,8 @@ func (ws *writeScheduler) collect(b *batchState, start int, allowData bool, avai
 		default:
 		}
 
-		// 2. Drain recovery retransmits (PTO probes bypass CWND).
-		if lr != nil {
+		// 2. Drain recovery retransmits (PTO probes bypass CWND; lock-free fast path when empty).
+		if lr != nil && lr.retransmitLen.Load() > 0 {
 			canRetx := allowData && (availCWND <= 0 || dataBytes < availCWND)
 			if rf, _, ok := lr.popRetransmit(canRetx); ok {
 				b.frames[n] = rf
@@ -535,15 +550,10 @@ func (ws *writeScheduler) writeLoop() {
 		var paceWait time.Duration
 		availCWND := 0
 		if lr != nil {
-			canSend = lr.canSend()
-			if canSend {
-				availCWND = lr.availableCWND()
-				paceWait = lr.timeUntilSend(time.Now())
-			}
-		}
-
-		if !haveFirst && lr != nil {
-			if rf, _, ok := lr.popRetransmit(canSend && paceWait == 0); ok {
+			var rf writeFrame
+			var hasRetx bool
+			canSend, availCWND, paceWait, rf, hasRetx = lr.acquireTxState(time.Now(), !haveFirst)
+			if hasRetx {
 				firstFrame = rf
 				haveFirst = true
 			}

@@ -187,6 +187,12 @@ func initiatorExchange(
 	pbuf := handshakeBuffer.Get().(*[]byte)
 	defer handshakeBuffer.Put(pbuf)
 
+	dc, isDatagram := conn.(*datagramConn)
+	var dgramBuf []byte
+	if isDatagram {
+		dgramBuf = make([]byte, defaultDatagramBufSize)
+	}
+
 	for attempt := 0; attempt < 2; attempt++ {
 		ephPriv, err := generateEphemeralX25519()
 		if err != nil {
@@ -199,6 +205,84 @@ func initiatorExchange(
 		}
 		if _, err := conn.Write(req); err != nil {
 			return nil, nil, [32]byte{}, err
+		}
+
+		if isDatagram {
+			// On datagram transports, ignore stray/forged/replayed datagrams until
+			// a valid PKT_RETRY (matching sentRandom) or validly signed PKT_HANDSHAKE_RESP
+			// arrives, or the handshake deadline expires.
+			gotRetry := false
+			for {
+				n, err := dc.readDatagram(dgramBuf)
+				if err != nil {
+					return nil, nil, [32]byte{}, err
+				}
+				if n < longHeaderLen || dgramBuf[1] != PROTOCOL_VERSION {
+					continue
+				}
+				respLen := int(binary.BigEndian.Uint16(dgramBuf[2:4]))
+				if respLen == 0 || respLen > MaxHandshakeLen || n != longHeaderLen+respLen {
+					continue
+				}
+				pktType := dgramBuf[0]
+				respBuf := dgramBuf[longHeaderLen : longHeaderLen+respLen]
+
+				if pktType == longPktRetry {
+					if attempt > 0 {
+						continue
+					}
+					echoRnd, tok, ok := parseRetryPacket(respBuf)
+					if !ok || !bytes.Equal(echoRnd[:], sentRandom[:8]) {
+						continue
+					}
+					retryToken = make([]byte, len(tok))
+					copy(retryToken, tok)
+					gotRetry = true
+					break
+				}
+				if pktType != longPktHandshakeResp || respLen != ResponderPayloadLen {
+					continue
+				}
+
+				resp, err := parseResponderHandshakeMessage(respBuf)
+				if err != nil || resp.SessionID == 0 {
+					continue
+				}
+				if resp.ChosenCipher != CipherAES128GCM && resp.ChosenCipher != CipherChaCha20Poly1305 {
+					continue
+				}
+				if cipherPref != CipherAuto && resp.ChosenCipher != cipherPref {
+					continue
+				}
+
+				signedPortion := respBuf[:responderSignedFieldsLen]
+				var signBuf [responderSignedFieldsLen + sha256.Size]byte
+				if !ed25519.Verify(resp.PublicKey, responderSignedMessage(signBuf[:0], signedPortion, req[longHeaderLen:]), resp.Signature) {
+					continue
+				}
+				// Cryptographically bound to our exact Init transcript: now enforce peer identity & params.
+				if verifyPeer != nil {
+					if err := verifyPeer(ed25519.PublicKey(resp.PublicKey)); err != nil {
+						return nil, nil, [32]byte{}, err
+					}
+				}
+				if nonce != 0 && resp.Nonce != nonce {
+					return nil, nil, [32]byte{}, ErrInvalidNonce
+				}
+				if sid != 0 && resp.SessionID != sid {
+					return nil, nil, [32]byte{}, ErrSessionIDMismatch
+				}
+
+				keysHash := computeKeysTranscript(req[longHeaderLen:], signedPortion)
+				pubCopy := make([]byte, ed25519.PublicKeySize)
+				copy(pubCopy, resp.PublicKey)
+				resp.PublicKey = pubCopy
+				resp.Signature = nil
+				return resp, ephPriv, keysHash, nil
+			}
+			if gotRetry {
+				continue
+			}
 		}
 
 		var lh [longHeaderLen]byte
@@ -326,8 +410,10 @@ func (d *dialer) resume(conn net.Conn) error {
 	}
 
 	// Install fresh ephemeral X25519 PFS keys for the resumed transport.
-	if err := s.crypto.rekeyOnResumption(ephPriv, resp.EphemeralX25519Pub[:], keysHash[:], uint16(next), true); err != nil {
-		return err
+	if s.crypto != nil {
+		if err := s.crypto.rekeyOnResumption(ephPriv, resp.EphemeralX25519Pub[:], keysHash[:], uint16(next), true); err != nil {
+			return err
+		}
 	}
 
 	var retireSeq uint64
@@ -429,6 +515,41 @@ func (c *datagramConn) Write(b []byte) (int, error) {
 }
 
 func (c *datagramConn) maxDatagramSize() int { return int(c.maxOut.Load()) }
+
+// readDatagram reads one complete datagram into dst (stripping raw IPv4 headers if needed).
+// Used during initiatorExchange so stray UDP datagrams can be cleanly discarded without
+// desynchronizing framing.
+func (c *datagramConn) readDatagram(dst []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
+	if c.r < c.w {
+		n := copy(dst, c.buf[c.r:c.w])
+		c.r, c.w = 0, 0
+		return n, nil
+	}
+
+	for {
+		n, err := c.Conn.Read(dst)
+		if err != nil {
+			if isTransientDatagramErr(err) {
+				continue
+			}
+			return 0, err
+		}
+		if n == 0 {
+			continue
+		}
+		if c.isRawIP && n >= 20 && (dst[0]>>4) == 4 {
+			ihl := int(dst[0]&0x0F) * 4
+			if ihl >= 20 && ihl <= n {
+				copy(dst[0:], dst[ihl:n])
+				n -= ihl
+			}
+		}
+		return n, nil
+	}
+}
 
 // Read is used during the initiator handshake; strips raw IPv4 headers in-place.
 func (c *datagramConn) Read(b []byte) (int, error) {

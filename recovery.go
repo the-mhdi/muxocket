@@ -252,12 +252,19 @@ const (
 
 type sentFrameRef struct {
 	kind        uint8
+	retxCount   uint8
 	ch          *Channel
 	uf          *unackedFrame
 	chID        uint32
 	seq         uint64
 	sid         uint64
 	retirePrior uint64
+}
+
+type ctrlDedupKey struct {
+	kind uint8
+	chID uint32
+	seq  uint64
 }
 
 type sentPacket struct {
@@ -314,6 +321,13 @@ func (p *sentPacket) frameAt(i int) sentFrameRef {
 	return p.extraFrames[i-len(p.inlineFrames)]
 }
 
+func (p *sentPacket) framePtr(i int) *sentFrameRef {
+	if i < len(p.inlineFrames) {
+		return &p.inlineFrames[i]
+	}
+	return &p.extraFrames[i-len(p.inlineFrames)]
+}
+
 func (p *sentPacket) clearFramesAndRecycle() {
 	for i := 0; i < p.frameCount && i < len(p.inlineFrames); i++ {
 		p.inlineFrames[i] = sentFrameRef{}
@@ -340,6 +354,7 @@ type ackedSegment struct {
 // fast retransmit, PTO probes, CUBIC/BBR congestion control, and packet pacing.
 type lossRecovery struct {
 	session *Session
+	mss     int
 
 	mu                   sync.Mutex
 	rtt                  rttStats
@@ -347,7 +362,10 @@ type lossRecovery struct {
 	pacer                *packetPacer
 	sent                 []*sentPacket
 	sentHead             int
+	unackedCount         int
 	bytesInFlight        int
+	largestSentPN        uint64
+	hasSent              bool
 	largestAcked         uint64
 	hasLargestAcked      bool
 	lastAckElicitingSent time.Time
@@ -365,10 +383,12 @@ type lossRecovery struct {
 	// Non-blocking retransmit queue drained by writeScheduler with priority over fresh writes.
 	retransmitQ    []retransmitEntry
 	retransmitHead int
+	retransmitLen  atomic.Int32
 
-	// Dynamic timer wakeup channel for recoveryLoop (0 polling when idle).
-	timerReset chan struct{}
-	deadline   time.Time
+	// Dynamic timer wakeup channel for recoveryLoop (lazy hysteresis, 0 polling when idle).
+	timerReset    chan struct{}
+	deadline      time.Time
+	armedDeadline time.Time
 
 	// Atomic mirror for lock-free reads in metrics/tests.
 	largestAckedAtomic atomic.Uint64
@@ -388,6 +408,7 @@ func newLossRecovery(s *Session, mss int) *lossRecovery {
 	}
 	lr := &lossRecovery{
 		session:    s,
+		mss:        mss,
 		rtt:        newRTTStats(cfg.RetransmitTimeout, cfg.AckInterval),
 		cc:         cc,
 		pacer:      pacer,
@@ -402,6 +423,44 @@ func newLossRecovery(s *Session, mss int) *lossRecovery {
 
 func (lr *lossRecovery) largestAckedInfo() (uint64, bool) {
 	return lr.largestAckedAtomic.Load(), lr.hasAckedAtomic.Load()
+}
+
+// acquireTxState returns CC permission, available CWND, pacing delay, and an optional
+// queued retransmission frame in a single lr.mu acquisition (hot TX path).
+func (lr *lossRecovery) acquireTxState(now time.Time, wantRetx bool) (canSend bool, availCWND int, paceWait time.Duration, retx writeFrame, hasRetx bool) {
+	var skipped [8]*unackedFrame
+	nSkipped := 0
+
+	lr.mu.Lock()
+	if lr.cc == nil {
+		canSend = true
+		availCWND = maxCongestionWindow
+	} else {
+		canSend = lr.cc.CanSend(lr.bytesInFlight)
+		if canSend {
+			cwnd := lr.cc.CongestionWindow()
+			if lr.bytesInFlight == 0 {
+				availCWND = cwnd
+			} else if rem := cwnd - lr.bytesInFlight; rem > 0 {
+				availCWND = rem
+			}
+			if lr.pacer != nil {
+				rate := lr.cc.PacingRate(&lr.rtt)
+				paceWait = lr.pacer.timeUntilSend(now, rate)
+			}
+		}
+	}
+
+	if wantRetx && lr.retransmitHead < len(lr.retransmitQ) {
+		allowNonPTO := canSend && paceWait == 0
+		retx, _, hasRetx = lr.popRetransmitLocked(allowNonPTO, &skipped, &nSkipped)
+	}
+	lr.mu.Unlock()
+
+	for i := 0; i < nSkipped; i++ {
+		skipped[i].release()
+	}
+	return
 }
 
 func (lr *lossRecovery) canSend() bool {
@@ -460,6 +519,11 @@ func (lr *lossRecovery) onPacketSent(pkt *sentPacket) {
 		return
 	}
 
+	if !lr.hasSent || pkt.pn > lr.largestSentPN {
+		lr.largestSentPN = pkt.pn
+		lr.hasSent = true
+	}
+
 	if lr.bytesInFlight == 0 {
 		lr.firstSentTime = pkt.sentTime
 		lr.deliveredTime = pkt.sentTime
@@ -483,6 +547,7 @@ func (lr *lossRecovery) onPacketSent(pkt *sentPacket) {
 	if pkt.ackEliciting {
 		lr.lastAckElicitingSent = pkt.sentTime
 		lr.sent = append(lr.sent, pkt)
+		lr.unackedCount++
 		lr.updateTimerLocked()
 	} else {
 		releaseSentPacketFrames(pkt)
@@ -502,9 +567,14 @@ func releaseSentPacketFrames(p *sentPacket) {
 
 // onAckReceived processes an incoming RFC 9000 SACK frame and executes RFC 9002
 // RTT updates, loss detection, fast retransmit, and congestion control updates.
-func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time) {
+// Returns true on protocol violation (acknowledging an unsent packet number >= maxSentPN).
+func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time, maxSentPN uint64) (protocolViolation bool) {
 	if af == nil || af.rangeCount <= 0 {
-		return
+		return false
+	}
+	// RFC 9000 Section 13.1: acknowledging a packet number never sent is a protocol error.
+	if af.largestAcked >= maxSentPN {
+		return true
 	}
 
 	var ackedSegs [32]ackedSegment
@@ -517,7 +587,11 @@ func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time) {
 	lr.mu.Lock()
 	if lr.closed {
 		lr.mu.Unlock()
-		return
+		return false
+	}
+	if lr.hasSent && af.largestAcked > lr.largestSentPN {
+		lr.mu.Unlock()
+		return true
 	}
 
 	priorInFlight := lr.bytesInFlight
@@ -529,9 +603,21 @@ func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time) {
 	var maxDeliveredAtSend uint64
 	var ratePkt *sentPacket
 
-	// Walk sent packets (ascending) against af.ranges (descending -> iterate from end).
+	// Binary-search lr.sent[lr.sentHead:] for the lowest acknowledged PN to avoid O(W) scans.
 	rIdx := af.rangeCount - 1
-	for i := lr.sentHead; i < len(lr.sent) && rIdx >= 0; {
+	minLow := af.ranges[rIdx].low
+	lo, hi := lr.sentHead, len(lr.sent)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if lr.sent[mid].pn < minLow {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	// Walk sent packets (ascending) against af.ranges (descending -> iterate from end).
+	for i := lo; i < len(lr.sent) && rIdx >= 0; {
 		p := lr.sent[i]
 		if p == nil || p.acked || p.lost {
 			i++
@@ -549,6 +635,9 @@ func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time) {
 
 		// p.pn is inside [r.low, r.high] -> newly acknowledged!
 		p.acked = true
+		if lr.unackedCount > 0 {
+			lr.unackedCount--
+		}
 		newlyAckedAny = true
 		if p.ackEliciting {
 			newlyAckedAckEliciting = true
@@ -595,7 +684,7 @@ func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time) {
 
 	if !newlyAckedAny {
 		lr.mu.Unlock()
-		return
+		return false
 	}
 
 	if !lr.hasLargestAcked || af.largestAcked > lr.largestAcked {
@@ -684,6 +773,7 @@ func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time) {
 	if wakeWriter && lr.session.writer != nil {
 		lr.session.writer.wake()
 	}
+	return false
 }
 
 func (lr *lossRecovery) detectLostPacketsLocked(now time.Time) (
@@ -727,6 +817,9 @@ func (lr *lossRecovery) detectLostPacketsLocked(now time.Time) (
 		}
 
 		p.lost = true
+		if lr.unackedCount > 0 {
+			lr.unackedCount--
+		}
 		if p.inFlight {
 			lr.bytesInFlight -= p.size
 			if lr.bytesInFlight < 0 {
@@ -740,7 +833,7 @@ func (lr *lossRecovery) detectLostPacketsLocked(now time.Time) (
 		}
 
 		for j := 0; j < p.frameCount; j++ {
-			ref := p.frameAt(j)
+			ref := p.framePtr(j)
 			nReq, gu := lr.enqueueRefRetransmitLocked(ref, false, maxRetx)
 			requeued += nReq
 			if gu != nil {
@@ -766,14 +859,19 @@ func (lr *lossRecovery) detectLostPacketsLocked(now time.Time) (
 	return
 }
 
-func (lr *lossRecovery) enqueueRefRetransmitLocked(ref sentFrameRef, isPTO bool, maxRetx int) (int, *Channel) {
+func (lr *lossRecovery) appendRetransmitLocked(e retransmitEntry) {
+	lr.retransmitQ = append(lr.retransmitQ, e)
+	lr.retransmitLen.Store(int32(len(lr.retransmitQ) - lr.retransmitHead))
+}
+
+func (lr *lossRecovery) enqueueRefRetransmitLocked(ref *sentFrameRef, isPTO bool, maxRetx int) (int, *Channel) {
 	switch ref.kind {
 	case sentFrameData, sentFrameFin:
 		uf := ref.uf
 		if uf == nil || uf.acked.Load() || uf.cancelled.Load() {
 			return 0, nil
 		}
-		if int(uf.retransmits.Add(1)) > maxRetx {
+		if maxRetx > 0 && int(uf.retransmits.Add(1)) > maxRetx {
 			uf.cancelled.Store(true)
 			return 0, ref.ch
 		}
@@ -791,28 +889,38 @@ func (lr *lossRecovery) enqueueRefRetransmitLocked(ref sentFrameRef, isPTO bool,
 			meta:   uf,
 			ch:     ref.ch,
 		}
-		lr.retransmitQ = append(lr.retransmitQ, retransmitEntry{frame: wf, isPTO: isPTO})
+		lr.appendRetransmitLocked(retransmitEntry{frame: wf, isPTO: isPTO})
 		return 1, nil
 
-	case sentFrameRst:
-		lr.retransmitQ = append(lr.retransmitQ, retransmitEntry{
-			frame: writeFrame{flag: FLG_RST, chID: ref.chID},
-			isPTO: isPTO,
-		})
-		return 1, nil
-
-	case sentFrameNewSID:
-		lr.retransmitQ = append(lr.retransmitQ, retransmitEntry{
-			frame: writeFrame{flag: FLG_NEW_SID, seq: ref.seq, sid: ref.sid, retirePrior: ref.retirePrior},
-			isPTO: isPTO,
-		})
-		return 1, nil
-
-	case sentFrameRetireSID:
-		lr.retransmitQ = append(lr.retransmitQ, retransmitEntry{
-			frame: writeFrame{flag: FLG_RETIRE_SID, seq: ref.seq},
-			isPTO: isPTO,
-		})
+	case sentFrameRst, sentFrameNewSID, sentFrameRetireSID:
+		nextRetx := int(ref.retxCount) + 1
+		if maxRetx > 0 && nextRetx > maxRetx {
+			return 0, nil
+		}
+		var nextU8 uint8
+		if nextRetx > 255 {
+			nextU8 = 255
+		} else {
+			nextU8 = uint8(nextRetx)
+		}
+		ref.retxCount = nextU8
+		switch ref.kind {
+		case sentFrameRst:
+			lr.appendRetransmitLocked(retransmitEntry{
+				frame: writeFrame{flag: FLG_RST, chID: ref.chID, retxCount: nextU8},
+				isPTO: isPTO,
+			})
+		case sentFrameNewSID:
+			lr.appendRetransmitLocked(retransmitEntry{
+				frame: writeFrame{flag: FLG_NEW_SID, seq: ref.seq, sid: ref.sid, retirePrior: ref.retirePrior, retxCount: nextU8},
+				isPTO: isPTO,
+			})
+		case sentFrameRetireSID:
+			lr.appendRetransmitLocked(retransmitEntry{
+				frame: writeFrame{flag: FLG_RETIRE_SID, seq: ref.seq, retxCount: nextU8},
+				isPTO: isPTO,
+			})
+		}
 		return 1, nil
 	}
 	return 0, nil
@@ -849,19 +957,14 @@ func (lr *lossRecovery) compactSentLocked() {
 }
 
 func (lr *lossRecovery) hasUnackedLocked() bool {
-	for i := lr.sentHead; i < len(lr.sent); i++ {
-		if p := lr.sent[i]; p != nil && !p.acked && !p.lost {
-			return true
-		}
-	}
-	return false
+	return lr.unackedCount > 0
 }
 
 func (lr *lossRecovery) updateTimerLocked() {
 	var next time.Time
 	if !lr.lossTime.IsZero() {
 		next = lr.lossTime
-	} else if lr.hasUnackedLocked() {
+	} else if lr.unackedCount > 0 {
 		shift := lr.ptoCount
 		if shift > 6 {
 			shift = 6
@@ -870,13 +973,18 @@ func (lr *lossRecovery) updateTimerLocked() {
 		next = lr.lastAckElicitingSent.Add(pto)
 	}
 
-	if next.Equal(lr.deadline) {
+	lr.deadline = next
+	if next.IsZero() {
 		return
 	}
-	lr.deadline = next
-	select {
-	case lr.timerReset <- struct{}{}:
-	default:
+	// Lazy hysteresis: wake recoveryLoop ONLY when timer is currently unarmed or
+	// the new deadline is strictly sooner than what recoveryLoop armed (e.g., lossTime).
+	// Advancing PTO forward on every sent packet does not wake recoveryLoop.
+	if lr.armedDeadline.IsZero() || next.Before(lr.armedDeadline) {
+		select {
+		case lr.timerReset <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -911,14 +1019,16 @@ func (lr *lossRecovery) onTimeout(now time.Time) {
 		lr.updateTimerLocked()
 		lr.mu.Unlock()
 	} else if lr.hasUnackedLocked() {
-		// PTO expired: prune any sent packets whose frames are all acked/cancelled,
-		// then send up to 2 probe packets (bypassing CWND per RFC 9002 Section 6.2.4).
+		// PTO expired: prune any sent packets whose frames are all acked/cancelled/exhausted,
+		// then send up to 2 deduplicated probe packets (bypassing CWND per RFC 9002 Section 6.2.4).
 		lr.ptoCount++
 		lr.ptoProbes.Add(1)
 		maxRetx := lr.session.config.MaxRetransmit
 		probed := 0
 		var probedUFs [8]*unackedFrame
 		probedUFCount := 0
+		var probedCtrls [8]ctrlDedupKey
+		probedCtrlCount := 0
 		hasActiveData := false
 
 		for i := lr.sentHead; i < len(lr.sent); i++ {
@@ -927,19 +1037,24 @@ func (lr *lossRecovery) onTimeout(now time.Time) {
 				continue
 			}
 
-			// Check if packet only held DATA/FIN frames that are now all acked/cancelled.
+			// Check if packet only held DATA/FIN/control frames that are now all acked/cancelled/exhausted.
 			if p.frameCount > 0 {
 				anyLive := false
 				for j := 0; j < p.frameCount; j++ {
 					ref := p.frameAt(j)
 					if ref.uf == nil {
-						anyLive = true
+						if maxRetx <= 0 || (int(ref.retxCount) < maxRetx && int(lr.ptoCount) <= maxRetx) {
+							anyLive = true
+						}
 					} else if !ref.uf.acked.Load() && !ref.uf.cancelled.Load() {
 						anyLive = true
 					}
 				}
 				if !anyLive {
 					p.lost = true
+					if lr.unackedCount > 0 {
+						lr.unackedCount--
+					}
 					if p.inFlight {
 						lr.bytesInFlight -= p.size
 						if lr.bytesInFlight < 0 {
@@ -969,7 +1084,7 @@ func (lr *lossRecovery) onTimeout(now time.Time) {
 
 			pktProbed := false
 			for j := 0; j < p.frameCount; j++ {
-				ref := p.frameAt(j)
+				ref := p.framePtr(j)
 				if ref.uf != nil {
 					dup := false
 					for k := 0; k < probedUFCount; k++ {
@@ -981,13 +1096,30 @@ func (lr *lossRecovery) onTimeout(now time.Time) {
 					if dup {
 						continue
 					}
+				} else {
+					ck := ctrlDedupKey{kind: ref.kind, chID: ref.chID, seq: ref.seq}
+					dup := false
+					for k := 0; k < probedCtrlCount; k++ {
+						if probedCtrls[k] == ck {
+							dup = true
+							break
+						}
+					}
+					if dup {
+						continue
+					}
 				}
 				nReq, gu := lr.enqueueRefRetransmitLocked(ref, true, maxRetx)
 				if nReq > 0 {
 					pktProbed = true
-					if ref.uf != nil && probedUFCount < len(probedUFs) {
-						probedUFs[probedUFCount] = ref.uf
-						probedUFCount++
+					if ref.uf != nil {
+						if probedUFCount < len(probedUFs) {
+							probedUFs[probedUFCount] = ref.uf
+							probedUFCount++
+						}
+					} else if probedCtrlCount < len(probedCtrls) {
+						probedCtrls[probedCtrlCount] = ctrlDedupKey{kind: ref.kind, chID: ref.chID, seq: ref.seq}
+						probedCtrlCount++
 					}
 				}
 				if gu != nil {
@@ -1002,11 +1134,14 @@ func (lr *lossRecovery) onTimeout(now time.Time) {
 		lr.compactSentLocked()
 
 		if probed == 0 && lr.hasUnackedLocked() {
-			if !hasActiveData && int(lr.ptoCount) > maxRetx {
+			if !hasActiveData && maxRetx > 0 && int(lr.ptoCount) > maxRetx {
 				// Retire stale control-only sent packets if peer is unreachable.
 				for i := lr.sentHead; i < len(lr.sent); i++ {
 					if p := lr.sent[i]; p != nil && !p.acked && !p.lost && p.frameCount == 0 {
 						p.lost = true
+						if lr.unackedCount > 0 {
+							lr.unackedCount--
+						}
 						if p.inFlight {
 							lr.bytesInFlight -= p.size
 							if lr.bytesInFlight < 0 {
@@ -1019,7 +1154,7 @@ func (lr *lossRecovery) onTimeout(now time.Time) {
 			} else if lr.hasUnackedLocked() {
 				// Fallback PING probe so peer replies with ACK.
 				seq := lr.session.pingSeq.Add(1)
-				lr.retransmitQ = append(lr.retransmitQ, retransmitEntry{
+				lr.appendRetransmitLocked(retransmitEntry{
 					frame: writeFrame{flag: FLG_PING, chID: seq},
 					isPTO: true,
 				})
@@ -1048,14 +1183,14 @@ func (lr *lossRecovery) onTimeout(now time.Time) {
 	}
 }
 
-// enqueueFrames queues explicit frames (e.g. on session resumption) into the high-priority retransmit queue.
+// enqueueRetransmit queues explicit frames (e.g. on session resumption) into the high-priority retransmit queue.
 func (lr *lossRecovery) enqueueRetransmit(wf writeFrame, isPTO bool) bool {
 	lr.mu.Lock()
 	if lr.closed {
 		lr.mu.Unlock()
 		return false
 	}
-	lr.retransmitQ = append(lr.retransmitQ, retransmitEntry{frame: wf, isPTO: isPTO})
+	lr.appendRetransmitLocked(retransmitEntry{frame: wf, isPTO: isPTO})
 	lr.mu.Unlock()
 	if lr.session.writer != nil {
 		lr.session.writer.wake()
@@ -1064,6 +1199,9 @@ func (lr *lossRecovery) enqueueRetransmit(wf writeFrame, isPTO bool) bool {
 }
 
 func (lr *lossRecovery) hasPendingRetransmit() (hasAny bool, hasPTO bool) {
+	if lr.retransmitLen.Load() == 0 {
+		return false, false
+	}
 	lr.mu.Lock()
 	if lr.retransmitHead < len(lr.retransmitQ) {
 		hasAny = true
@@ -1073,12 +1211,10 @@ func (lr *lossRecovery) hasPendingRetransmit() (hasAny bool, hasPTO bool) {
 	return
 }
 
-func (lr *lossRecovery) popRetransmit(allowNonPTO bool) (writeFrame, bool, bool) {
-	lr.mu.Lock()
+func (lr *lossRecovery) popRetransmitLocked(allowNonPTO bool, skipped *[8]*unackedFrame, nSkipped *int) (writeFrame, bool, bool) {
 	for lr.retransmitHead < len(lr.retransmitQ) {
 		e := lr.retransmitQ[lr.retransmitHead]
 		if !e.isPTO && !allowNonPTO {
-			lr.mu.Unlock()
 			return writeFrame{}, false, false
 		}
 		lr.retransmitQ[lr.retransmitHead] = retransmitEntry{}
@@ -1098,23 +1234,44 @@ func (lr *lossRecovery) popRetransmit(allowNonPTO bool) (writeFrame, bool, bool)
 			lr.retransmitQ = lr.retransmitQ[:n]
 			lr.retransmitHead = 0
 		}
+		lr.retransmitLen.Store(int32(len(lr.retransmitQ) - lr.retransmitHead))
 		// Skip frames that were already ACKed or cancelled while waiting in retransmitQ.
 		if uf, ok := e.frame.meta.(*unackedFrame); ok {
 			if uf.acked.Load() || uf.cancelled.Load() {
-				lr.mu.Unlock()
-				uf.release()
-				lr.mu.Lock()
+				if *nSkipped < len(skipped) {
+					skipped[*nSkipped] = uf
+					*nSkipped++
+				} else {
+					lr.mu.Unlock()
+					uf.release()
+					lr.mu.Lock()
+				}
 				continue
 			}
 		}
-		lr.mu.Unlock()
 		return e.frame, e.isPTO, true
 	}
-	lr.mu.Unlock()
+	lr.retransmitLen.Store(0)
 	return writeFrame{}, false, false
 }
 
-// onResume resets PTO backoff and immediately schedules retransmission on the new transport.
+func (lr *lossRecovery) popRetransmit(allowNonPTO bool) (writeFrame, bool, bool) {
+	if lr.retransmitLen.Load() == 0 {
+		return writeFrame{}, false, false
+	}
+	var skipped [8]*unackedFrame
+	nSkipped := 0
+	lr.mu.Lock()
+	wf, isPTO, ok := lr.popRetransmitLocked(allowNonPTO, &skipped, &nSkipped)
+	lr.mu.Unlock()
+	for i := 0; i < nSkipped; i++ {
+		skipped[i].release()
+	}
+	return wf, isPTO, ok
+}
+
+// onResume resets PTO backoff and congestion control state (RFC 9000 Section 9.4)
+// and schedules retransmission on the new transport path.
 func (lr *lossRecovery) onResume() {
 	lr.mu.Lock()
 	if lr.closed {
@@ -1124,11 +1281,20 @@ func (lr *lossRecovery) onResume() {
 	lr.ptoCount = 0
 	lr.lossTime = time.Time{}
 	lr.lastAckElicitingSent = time.Now()
+	if lr.cc != nil {
+		lr.cc = newCongestionController(lr.session.config.CongestionControl, lr.session.config.Reliability, lr.mss)
+		if lr.cc != nil {
+			lr.cwndAtomic.Store(int64(lr.cc.CongestionWindow()))
+		}
+	}
+	if lr.pacer != nil {
+		lr.pacer = newPacketPacer(lr.mss)
+	}
 	lr.updateTimerLocked()
 	lr.mu.Unlock()
 }
 
-// runLoop drives the exact dynamic loss/PTO timer (0 polling when idle).
+// runLoop drives the exact dynamic loss/PTO timer with lazy hysteresis (0 polling when idle).
 func (lr *lossRecovery) runLoop() {
 	var timer *time.Timer
 	var timerCh <-chan time.Time
@@ -1142,6 +1308,7 @@ func (lr *lossRecovery) runLoop() {
 		lr.mu.Lock()
 		dl := lr.deadline
 		closed := lr.closed
+		lr.armedDeadline = dl
 		lr.mu.Unlock()
 		if closed {
 			return
@@ -1176,6 +1343,18 @@ func (lr *lossRecovery) runLoop() {
 			return
 		case <-lr.timerReset:
 		case now := <-timerCh:
+			lr.mu.Lock()
+			curDL := lr.deadline
+			closed := lr.closed
+			lr.armedDeadline = time.Time{}
+			lr.mu.Unlock()
+			if closed {
+				return
+			}
+			if curDL.IsZero() || now.Before(curDL) {
+				// Deadline moved later (or cleared) while we slept — re-arm lazily.
+				continue
+			}
 			lr.onTimeout(now)
 		}
 	}
@@ -1198,6 +1377,8 @@ func (lr *lossRecovery) close() {
 	}
 	lr.sent = nil
 	lr.sentHead = 0
+	lr.unackedCount = 0
+	lr.retransmitLen.Store(0)
 	for i := lr.retransmitHead; i < len(lr.retransmitQ); i++ {
 		if uf, ok := lr.retransmitQ[i].frame.meta.(*unackedFrame); ok && uf != nil {
 			toRelease = append(toRelease, uf)
