@@ -434,6 +434,9 @@ func (b *bbrCC) PacingRate(rtt *rttStats) uint64 {
 		return 0
 	}
 	rate := float64(bw) * b.pacingGain * 0.99 // 1% headroom per BBR spec
+	if rate > float64(1<<50) {
+		return 0
+	}
 	if rate < float64(b.mss)*4 {
 		rate = float64(b.mss) * 4
 	}

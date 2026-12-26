@@ -612,10 +612,10 @@ func (c *Channel) feed(buffer *[]byte) error {
 		}
 		return io.ErrClosedPipe
 	}
-	if c.ringBytes.Load() >= c.maxRecvBytes() || c.session.recvBuffered.Load() >= c.session.maxSessionRecvBytes() {
+	n := int64(len(*buffer))
+	if c.ringBytes.Load() >= c.maxRecvBytes() || c.session.recvBuffered.Load()+n > c.session.maxSessionRecvBytes() {
 		return io.ErrShortBuffer
 	}
-	n := int64(len(*buffer))
 	if !c.ring.TryPush(*buffer, buffer, 0) {
 		return io.ErrClosedPipe
 	}
@@ -638,13 +638,13 @@ func (c *Channel) feedPayload(payload []byte, head *[]byte) error {
 		}
 		return io.ErrClosedPipe
 	}
-	if c.ringBytes.Load() >= c.maxRecvBytes() || c.session.recvBuffered.Load() >= c.session.maxSessionRecvBytes() {
+	n := int64(len(payload))
+	if c.ringBytes.Load() >= c.maxRecvBytes() || c.session.recvBuffered.Load()+n > c.session.maxSessionRecvBytes() {
 		if head != nil {
 			_ = defaultAllocator.Put(head)
 		}
 		return io.ErrShortBuffer
 	}
-	n := int64(len(payload))
 	if !c.ring.TryPush(payload, head, 0) {
 		if head != nil {
 			_ = defaultAllocator.Put(head)
@@ -654,6 +654,25 @@ func (c *Channel) feedPayload(payload []byte, head *[]byte) error {
 	c.ringBytes.Add(n)
 	c.session.recvBuffered.Add(n)
 
+	if c.waitState.Load() == stateWaiting {
+		c.wakeReader()
+	}
+	return nil
+}
+
+// pushRingFromReorder transfers an already-accepted, already-accounted segment
+// from c.reorderMap into c.ring (net 0 change to session.recvBuffered on success,
+// and decrements session.recvBuffered if discarded due to channel/session close).
+func (c *Channel) pushRingFromReorder(payload []byte, head *[]byte) error {
+	n := int64(len(payload))
+	if c.closed.Load() || c.session.isClosed() || !c.ring.TryPush(payload, head, 0) {
+		if head != nil {
+			_ = defaultAllocator.Put(head)
+		}
+		c.session.recvBuffered.Add(-n)
+		return io.ErrClosedPipe
+	}
+	c.ringBytes.Add(n)
 	if c.waitState.Load() == stateWaiting {
 		c.wakeReader()
 	}
@@ -680,7 +699,7 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 	case offset == c.readOffset:
 		// Receiver-enforced flow-control cap: do not advance readOffset or ACK
 		// if a misbehaving peer floods beyond per-stream or session-wide receive limits.
-		if !c.closed.Load() && (c.ringBytes.Load() >= c.maxRecvBytes() || c.session.recvBuffered.Load() >= c.session.maxSessionRecvBytes()) {
+		if !c.closed.Load() && (c.ringBytes.Load() >= c.maxRecvBytes() || c.session.recvBuffered.Load()+int64(length) > c.session.maxSessionRecvBytes()) {
 			if head != nil {
 				_ = defaultAllocator.Put(head)
 			}
@@ -703,14 +722,9 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 			if !exists {
 				break
 			}
-			if !c.closed.Load() && c.ringBytes.Load() >= c.maxRecvBytes() {
-				break
-			}
 			delete(c.reorderMap, c.readOffset)
 			c.reorderBytes -= uint64(nextFrame.length)
-			// Move accounting cleanly from reorderMap to ring (net 0 when feedPayload succeeds).
-			c.session.recvBuffered.Add(-int64(nextFrame.length))
-			if err := c.feedPayload(nextFrame.payload, nextFrame.head); err != nil {
+			if err := c.pushRingFromReorder(nextFrame.payload, nextFrame.head); err != nil {
 				c.creditSession(nextFrame.length)
 			}
 			c.readOffset += uint64(nextFrame.length)

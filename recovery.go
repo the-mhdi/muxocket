@@ -726,7 +726,12 @@ func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time, maxSentPN uin
 		}
 		deliv := lr.delivered - ratePkt.deliveredAtSend
 		if interval > 0 && deliv > 0 {
-			lr.rsScratch.deliveryRate = uint64(float64(deliv) / interval.Seconds())
+			r := float64(deliv) / interval.Seconds()
+			if r >= float64(1<<50) {
+				lr.rsScratch.deliveryRate = 1 << 50
+			} else {
+				lr.rsScratch.deliveryRate = uint64(r)
+			}
 		}
 	}
 

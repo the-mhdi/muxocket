@@ -273,7 +273,7 @@ func newSession(conn io.ReadWriteCloser, cfg *Config, id uint64, crypto *packetC
 		cfg.ConnectionResumeTimeout = 5 * time.Second
 	}
 	if cfg.LingerCloseTimeout == 0 {
-		cfg.LingerCloseTimeout = 5 * time.Second
+		cfg.LingerCloseTimeout = 3 * time.Second
 	}
 	if cfg.ChannelCloseTimeout == 0 {
 		cfg.ChannelCloseTimeout = DefaultChannelCloseTimeout

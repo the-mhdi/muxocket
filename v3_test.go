@@ -2297,3 +2297,91 @@ func TestV3_Audit_S11_ReplayWindow4096_And_Zeroize(t *testing.T) {
 		t.Fatal("rxCur.secret not zeroized")
 	}
 }
+
+// Regression test: transferring already-accepted segments from reorderMap to ring
+// when ringBytes or session.recvBuffered is right at its cap must never silently drop
+// segments or deadlock subsequent reads.
+func TestV3_Audit_ReorderToRing_NoDropOrDeadlockAtSessionCap(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.KeepAlive = false
+	cfg.InitialStreamWindow = 16 * 1024  // maxRecvBytes = 32 KiB
+	cfg.InitialSessionWindow = 32 * 1024 // maxSessionRecvBytes = 64 KiB
+	cfg.MaxFrameDataSize = 8 * 1024
+
+	s := NewSession(c1, cfg)
+	defer s.Close()
+
+	chA, err := s.OpenChannel("chA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chB, err := s.OpenChannel("chB")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fill chA ring to 32 KiB (exact per-stream cap) -> session recvBuffered = 32 KiB.
+	for off := uint64(0); off < 32*1024; off += 8 * 1024 {
+		p := defaultAllocator.Get(8 * 1024)
+		for i := range *p {
+			(*p)[i] = byte('A')
+		}
+		if !chA.feedReliable(off, p, 8*1024) {
+			t.Fatalf("chA in-order feed failed at offset %d", off)
+		}
+	}
+
+	// On chB, buffer three out-of-order 8 KiB segments at offsets 8K, 16K, 24K (total 24 KiB in reorderMap).
+	// Session recvBuffered is now 56 KiB (leaving exactly 8 KiB before the 64 KiB cap!).
+	for idx := uint64(1); idx <= 3; idx++ {
+		p := defaultAllocator.Get(8 * 1024)
+		for i := range *p {
+			(*p)[i] = byte('0' + idx)
+		}
+		if !chB.feedReliable(idx*8*1024, p, 8*1024) {
+			t.Fatalf("chB out-of-order feed failed at idx %d", idx)
+		}
+	}
+	chB.handleFinReliable(32 * 1024)
+
+	// Now deliver the missing 8 KiB segment at offset 0: session.recvBuffered hits exact 64 KiB cap!
+	// All three reorderMap segments (24 KiB) MUST drain contiguously into chB.ring without loss or stall.
+	p0 := defaultAllocator.Get(8 * 1024)
+	for i := range *p0 {
+		(*p0)[i] = '0'
+	}
+	if !chB.feedReliable(0, p0, 8*1024) {
+		t.Fatal("chB missing offset-0 segment was unexpectedly rejected")
+	}
+
+	// Read all 32 KiB + EOF from chB: every single byte must match '0', '1', '2', '3'.
+	got, err := io.ReadAll(chB)
+	if err != nil {
+		t.Fatalf("chB ReadAll failed: %v", err)
+	}
+	if len(got) != 32*1024 {
+		t.Fatalf("chB lost data during reorder->ring transfer: got %d bytes, want 32768", len(got))
+	}
+	for idx := 0; idx < 4; idx++ {
+		want := byte('0' + idx)
+		for i := 0; i < 8*1024; i++ {
+			if got[idx*8*1024+i] != want {
+				t.Fatalf("byte mismatch in segment %d at %d: got %c want %c", idx, i, got[idx*8*1024+i], want)
+			}
+		}
+	}
+
+	_ = chA.Close()
+	_ = chB.Close()
+	_ = s.Close()
+	if rem := s.recvBuffered.Load(); rem != 0 {
+		t.Fatalf("recvBuffered leaked: %d", rem)
+	}
+}
