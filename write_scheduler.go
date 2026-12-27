@@ -177,7 +177,7 @@ var batchStatePool = sync.Pool{
 	New: func() any { return new(batchState) },
 }
 
-func (ws *writeScheduler) compactAndResolveControlFrames(b *batchState, n int) int {
+func (ws *writeScheduler) compactAndResolveControlFrames(b *batchState, n int, now time.Time) int {
 	outIdx := 0
 	b.hasAck = false
 
@@ -188,7 +188,10 @@ func (ws *writeScheduler) compactAndResolveControlFrames(b *batchState, n int) i
 		case *ackTracker:
 			m.ackPending.Store(false)
 			if !b.hasAck {
-				if m.buildAckFrame(time.Now(), &b.ack) {
+				if now.IsZero() {
+					now = time.Now()
+				}
+				if m.buildAckFrame(now, &b.ack) {
 					b.hasAck = true
 				} else {
 					releaseFrame(f)
@@ -275,8 +278,8 @@ func (ws *writeScheduler) ensurePktBuf(need int) {
 	}
 }
 
-func (ws *writeScheduler) writeBatch(b *batchState, writer io.Writer, n int) error {
-	outCount := ws.compactAndResolveControlFrames(b, n)
+func (ws *writeScheduler) writeBatch(b *batchState, writer io.Writer, n int, now time.Time) error {
+	outCount := ws.compactAndResolveControlFrames(b, n, now)
 	if outCount == 0 {
 		return nil
 	}
@@ -292,10 +295,10 @@ func (ws *writeScheduler) writeBatch(b *batchState, writer io.Writer, n int) err
 		af = &b.ack
 	}
 
-	return ws.flushPackets(writer, frames, af)
+	return ws.flushPackets(writer, frames, af, now)
 }
 
-func (ws *writeScheduler) flushPackets(writer io.Writer, frames []writeFrame, af *ackFrame) error {
+func (ws *writeScheduler) flushPackets(writer io.Writer, frames []writeFrame, af *ackFrame, now time.Time) error {
 	dw, isDatagram := writer.(datagramWriter)
 	var maxPkt int
 	if isDatagram {
@@ -315,6 +318,9 @@ func (ws *writeScheduler) flushPackets(writer io.Writer, frames []writeFrame, af
 
 	crypto := ws.session.crypto
 	lr := ws.session.getRecovery()
+	if lr != nil && now.IsZero() {
+		now = time.Now()
+	}
 	tagLen := 0
 	if crypto != nil {
 		tagLen = AEADTagSize
@@ -432,7 +438,7 @@ func (ws *writeScheduler) flushPackets(writer io.Writer, frames []writeFrame, af
 		// Register in RFC 9002 loss recovery BEFORE writing so an immediate loopback ACK
 		// can never race ahead of sent-packet registration.
 		if lr != nil {
-			sp := acquireSentPacket(pn, time.Now(), len(wire), ackEliciting, ackEliciting)
+			sp := acquireSentPacket(pn, now, len(wire), ackEliciting, ackEliciting)
 			if ackEliciting {
 				for i := idx; i < endIdx; i++ {
 					f := &frames[i]
@@ -549,10 +555,12 @@ func (ws *writeScheduler) writeLoop() {
 		canSend := true
 		var paceWait time.Duration
 		availCWND := 0
+		var batchNow time.Time
 		if lr != nil {
+			batchNow = time.Now()
 			var rf writeFrame
 			var hasRetx bool
-			canSend, availCWND, paceWait, rf, hasRetx = lr.acquireTxState(time.Now(), !haveFirst)
+			canSend, availCWND, paceWait, rf, hasRetx = lr.acquireTxState(batchNow, !haveFirst)
 			if hasRetx {
 				firstFrame = rf
 				haveFirst = true
@@ -575,6 +583,7 @@ func (ws *writeScheduler) writeLoop() {
 					if lr != nil {
 						lr.markAppLimited()
 					}
+					batchNow = time.Time{} // refresh timestamp after blocking idle wait
 					select {
 					case <-ws.die:
 						ws.finalFlush(b)
@@ -601,6 +610,7 @@ func (ws *writeScheduler) writeLoop() {
 					}
 					paceTimer.Reset(paceWait)
 				}
+				batchNow = time.Time{}
 				select {
 				case <-ws.die:
 					ws.finalFlush(b)
@@ -615,6 +625,7 @@ func (ws *writeScheduler) writeLoop() {
 				}
 			} else {
 				// CWND full: still immediately send control frames & PTO probes; block data.
+				batchNow = time.Time{}
 				select {
 				case <-ws.die:
 					ws.finalFlush(b)
@@ -637,6 +648,7 @@ func (ws *writeScheduler) writeLoop() {
 			if writer != nil {
 				break
 			}
+			batchNow = time.Time{}
 			select {
 			case <-ws.die:
 				for i := 0; i < batchCount; i++ {
@@ -648,7 +660,7 @@ func (ws *writeScheduler) writeLoop() {
 			}
 		}
 
-		if err := ws.writeBatch(b, writer, batchCount); err != nil {
+		if err := ws.writeBatch(b, writer, batchCount, batchNow); err != nil {
 			if rwc, ok := writer.(io.ReadWriteCloser); ok {
 				ws.session.handleDisconnect(rwc)
 			} else {
@@ -678,7 +690,7 @@ func (ws *writeScheduler) finalFlush(b *batchState) {
 		if n == 0 {
 			break
 		}
-		if err := ws.writeBatch(b, writer, n); err != nil {
+		if err := ws.writeBatch(b, writer, n, time.Time{}); err != nil {
 			return
 		}
 	}
@@ -686,7 +698,7 @@ func (ws *writeScheduler) finalFlush(b *batchState) {
 		return
 	}
 	b.frames[0] = writeFrame{flag: FLG_GOAWAY}
-	_ = ws.writeBatch(b, writer, 1)
+	_ = ws.writeBatch(b, writer, 1, time.Time{})
 }
 
 func (ws *writeScheduler) alterConnIfSame(w io.Writer) {

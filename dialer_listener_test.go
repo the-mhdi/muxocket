@@ -1,6 +1,7 @@
 package muxocket
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -493,14 +494,19 @@ func TestListener_SessionResumption_WrongKey_HijackingAttempt(t *testing.T) {
 		errChan <- err
 	}()
 
-	// Attacker tries to resume legit session using their OWN keypair
-	_, attackerPriv, _ := ed25519.GenerateKey(rand.Reader)
+	// Attacker tries to resume legit session using their OWN keypair.
+	// Resumption Init omits cleartext PublicKey for migration unlinkability, so the
+	// server verifies the signature against the bound initiatorPublicKey and rejects it.
+	attackerPub, attackerPriv, _ := ed25519.GenerateKey(rand.Reader)
 	hijackPacket, _ := BuildInitiatorHandshake(sid, 1, attackerPriv)
+	if bytes.Contains(hijackPacket, attackerPub) {
+		t.Fatal("resumption handshake leaked static PublicKey in cleartext")
+	}
 	_, _ = cClient.Write(hijackPacket)
 
 	err := <-errChan
-	if err == nil || err.Error() != "invalid public key for session resumption" {
-		t.Fatalf("Expected public key mismatch error on hijacking attempt, got: %v", err)
+	if !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("Expected ErrInvalidSignature on hijacking attempt, got: %v", err)
 	}
 }
 

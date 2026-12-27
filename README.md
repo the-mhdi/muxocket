@@ -211,7 +211,7 @@ fmt.Println(string(reply))
 | `MaxSessions` | `4096` | hard session-table cap on `Listen` and `ListenPacket` |
 | `SessionIDPoolSize` | `4` | spare uncorrelated 64-bit Session IDs issued per session (up to 8) |
 | `SessionIDRotatePackets` | `0` | auto-rotate Session ID every N TX packets (`0` = on-resume & manual only) |
-| `MaxFrameDataSize` | 16 KiB | max payload per frame (listener decides; capped to `MTU-48` on datagrams) |
+| `MaxFrameDataSize` | 16320 B | max payload per frame (fits 16 KiB slab with v3 header+tag; capped to `MTU-48` on datagrams) |
 | `InitialStreamWindow` / `InitialSessionWindow` | 1 MiB / 4 MiB | flow-control credit (listener decides) |
 | `MaxWriteBufferSize` | `32` | write queue depth, in frames |
 | `KeepAlive`, `KeepAliveInterval`, `KeepAliveTimeout` | on, 5 s, 30 s | PING/PONG; dead transports are detected |

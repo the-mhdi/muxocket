@@ -39,16 +39,18 @@ var (
 
 const (
 	// Wire payload sizes for Protocol v3 (excluding 4-byte Long Header)
-	MinInitiatorHandshakeLen = 175 // 8 sid + 2 nonce + 1 mask + 1 pref + 32 rand + 32 x25519 + 1 tokLen + 1 pubLen + 32 pub + 1 sigLen + 64 sig
-	MaxHandshakeLen          = 512
-	ResponderPayloadLen      = 159 // 8 sid + 2 nonce + 1 cipher + 16 params + 2 flags + 32 x25519 + 1 pubLen + 32 pub + 1 sigLen + 64 sig
-	responderSignedFieldsLen = 94  // everything before sigLen byte
+	MinResumptionHandshakeLen = 143 // 8 sid + 2 nonce + 1 mask + 1 pref + 32 rand + 32 x25519 + 1 tokLen + 1 pubLen(0) + 1 sigLen + 64 sig
+	MinInitiatorHandshakeLen  = 175 // fresh handshake: includes 32-byte Ed25519 public key
+	MaxHandshakeLen           = 512
+	ResponderPayloadLen       = 159 // 8 sid + 2 nonce + 1 cipher + 16 params + 2 flags + 32 x25519 + 1 pubLen + 32 pub + 1 sigLen + 64 sig
+	responderSignedFieldsLen  = 94  // everything before sigLen byte
 
-	maxConcurrentStreamHandshakes = 256
+	maxConcurrentStreamHandshakes = 512
 	maxConcurrentPacketHandshakes = 64
 	maxConcurrentPacketResumes    = 32
 	peerConnShardCount            = 64
 	maxAcceptEnqueueWait          = 2 * time.Second
+	streamHeaderReadTimeout       = 3 * time.Second
 
 	initSignLabel        = "muxocket/v3 init\x00"
 	transcriptLabel      = "muxocket/v3 responder transcript\x00"
@@ -463,7 +465,9 @@ func (ln *Listener) verifyParsedInitiator(parsedMsg *initiatorHandshakeMessage, 
 			return nil, nil, false, ErrInvalidNonce
 		}
 
-		if len(parsedMsg.PublicKey) != ed25519.PublicKeySize || !bytes.Equal(parsedMsg.PublicKey, session.initiatorPublicKey[:]) {
+		// On resumption, client omits cleartext PublicKey for migration unlinkability;
+		// if a peer does send it, verify it still matches the session's bound identity.
+		if len(parsedMsg.PublicKey) != 0 && (len(parsedMsg.PublicKey) != ed25519.PublicKeySize || !bytes.Equal(parsedMsg.PublicKey, session.initiatorPublicKey[:])) {
 			return nil, nil, false, errors.New("invalid public key for session resumption")
 		}
 
@@ -588,7 +592,11 @@ func (ln *Listener) retireExtraSessionID(as *activeSession, sid uint64) {
 }
 
 func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
-	_ = conn.SetDeadline(time.Now().Add(ln.handshakeTimeout))
+	hdrTimeout := ln.handshakeTimeout
+	if hdrTimeout <= 0 || hdrTimeout > streamHeaderReadTimeout {
+		hdrTimeout = streamHeaderReadTimeout
+	}
+	_ = conn.SetDeadline(time.Now().Add(hdrTimeout))
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 
 	pbuf := handshakeBuffer.Get().(*[]byte)
@@ -606,11 +614,14 @@ func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
 		return nil, false, ErrProtocolVersionMismatch
 	}
 	length := binary.BigEndian.Uint16(lh[2:4])
-	if length < MinInitiatorHandshakeLen {
+	if length < MinResumptionHandshakeLen {
 		return nil, false, errors.New("handshake message too short")
 	}
 	if length > MaxHandshakeLen {
 		return nil, false, errors.New("handshake message too long")
+	}
+	if ln.handshakeTimeout > hdrTimeout {
+		_ = conn.SetDeadline(time.Now().Add(ln.handshakeTimeout))
 	}
 
 	if _, err := io.ReadFull(conn, buf[:length]); err != nil {
@@ -859,7 +870,7 @@ type initiatorHandshakeMessage struct {
 }
 
 func parseInitiatorHandshakeMessage(data []byte) (*initiatorHandshakeMessage, error) {
-	if len(data) < MinInitiatorHandshakeLen {
+	if len(data) < MinResumptionHandshakeLen {
 		return nil, ErrMalformedHandshake
 	}
 
@@ -877,7 +888,7 @@ func parseInitiatorHandshakeMessage(data []byte) (*initiatorHandshakeMessage, er
 		return nil, ErrMalformedHandshake
 	}
 	off := 77
-	if len(data) < off+tokLen+1+ed25519.PublicKeySize+1+ed25519.SignatureSize {
+	if len(data) < off+tokLen+1+1+ed25519.SignatureSize {
 		return nil, ErrMalformedHandshake
 	}
 	if tokLen > 0 {
@@ -887,11 +898,20 @@ func parseInitiatorHandshakeMessage(data []byte) (*initiatorHandshakeMessage, er
 
 	pubLen := int(data[off])
 	off++
-	if pubLen != ed25519.PublicKeySize || len(data) < off+pubLen+1 {
-		return nil, errors.New("malformed handshake: public key out of bounds")
+	if msg.SessionID == 0 {
+		if pubLen != ed25519.PublicKeySize || len(data) < off+pubLen+1 {
+			return nil, errors.New("malformed handshake: public key out of bounds")
+		}
+	} else {
+		// Resumption may omit cleartext public key (pubLen == 0) for migration unlinkability.
+		if (pubLen != 0 && pubLen != ed25519.PublicKeySize) || len(data) < off+pubLen+1 {
+			return nil, errors.New("malformed handshake: public key out of bounds")
+		}
 	}
-	msg.PublicKey = data[off : off+pubLen]
-	off += pubLen
+	if pubLen > 0 {
+		msg.PublicKey = data[off : off+pubLen]
+		off += pubLen
+	}
 	msg.signedLen = off
 
 	sigLen := int(data[off])
@@ -968,7 +988,14 @@ func buildInitiatorHandshakeFull(
 	}
 
 	cipherMask := cipherPref.maskBit()
-	payloadLen := MinInitiatorHandshakeLen + len(token)
+	// Omit cleartext static Ed25519 PublicKey on resumption (sessionID != 0) so passive
+	// observers cannot link sessions across IP/MAC migrations despite rotated Session IDs.
+	includePub := sessionID == 0
+	pubWireLen := 0
+	if includePub {
+		pubWireLen = len(pub)
+	}
+	payloadLen := MinResumptionHandshakeLen + pubWireLen + len(token)
 	packet = make([]byte, longHeaderLen+payloadLen)
 	packet[0] = longPktHandshakeInit
 	packet[1] = PROTOCOL_VERSION
@@ -987,10 +1014,12 @@ func buildInitiatorHandshakeFull(
 		copy(payload[off:off+len(token)], token)
 		off += len(token)
 	}
-	payload[off] = byte(len(pub))
+	payload[off] = byte(pubWireLen)
 	off++
-	copy(payload[off:off+len(pub)], pub)
-	off += len(pub)
+	if includePub {
+		copy(payload[off:off+len(pub)], pub)
+		off += len(pub)
+	}
 
 	var signBuf [MaxHandshakeLen + 32]byte
 	signedMsg := initiatorSignedMessage(signBuf[:0], payload[:off])

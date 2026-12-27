@@ -577,9 +577,9 @@ func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time, maxSentPN uin
 		return true
 	}
 
-	var ackedSegs [32]ackedSegment
+	var ackedSegs [64]ackedSegment
 	ackedList := ackedSegs[:0]
-	var toRelease [32]*unackedFrame
+	var toRelease [64]*unackedFrame
 	relList := toRelease[:0]
 	var giveUp []*Channel
 	wakeWriter := false

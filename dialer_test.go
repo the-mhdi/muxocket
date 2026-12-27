@@ -494,7 +494,7 @@ func TestDialer_ReplayedServerResponse_Rejected(t *testing.T) {
 		sOK.Write(recorded)
 	}()
 	// Different request (new random) -> must fail even with the same key.
-	if _, _, _, err := initiatorExchange(cOK, time.Second, 0, 0, oldPriv, CipherAuto, nil); !errors.Is(err, ErrInvalidSignature) {
+	if _, _, _, err := initiatorExchange(cOK, time.Second, 0, 0, oldPriv, CipherAuto, nil, nil); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("replayed response accepted for a new request, err=%v", err)
 	}
 }

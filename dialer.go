@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	DefaultHandshakeTimeout = 5 * time.Second
-	defaultDatagramBufSize  = 2048
-	maxUDPPayload           = 65535
+	DefaultHandshakeTimeout    = 5 * time.Second
+	defaultDatagramBufSize     = 2048
+	maxUDPPayload              = 65535
+	maxHandshakeVerifyFailures = 64
 )
 
 var (
@@ -106,7 +107,7 @@ func (d *Dialer) dial(conn net.Conn, priv ed25519.PrivateKey) (*Session, *respon
 	tconn := wrapTransport(conn)
 	timeout := d.timeout()
 
-	resp, ephPriv, keysHash, err := initiatorExchange(tconn, timeout, 0, 0, priv, cfg.CipherSuite, cfg.VerifyPeerKey)
+	resp, ephPriv, keysHash, err := initiatorExchange(tconn, timeout, 0, 0, priv, cfg.CipherSuite, cfg.VerifyPeerKey, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -177,6 +178,7 @@ func initiatorExchange(
 	priv ed25519.PrivateKey,
 	cipherPref CipherSuite,
 	verifyPeer func(ed25519.PublicKey) error,
+	expectedServerPub []byte,
 ) (*responderHandshakeMessage, *ecdh.PrivateKey, [32]byte, error) {
 	if timeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(timeout))
@@ -212,6 +214,7 @@ func initiatorExchange(
 			// a valid PKT_RETRY (matching sentRandom) or validly signed PKT_HANDSHAKE_RESP
 			// arrives, or the handshake deadline expires.
 			gotRetry := false
+			badVerifyCount := 0
 			for {
 				n, err := dc.readDatagram(dgramBuf)
 				if err != nil {
@@ -265,29 +268,38 @@ func initiatorExchange(
 				if err != nil || resp.SessionID == 0 {
 					continue
 				}
+				if resp.Nonce != nonce {
+					continue
+				}
+				if sid != 0 && resp.SessionID != sid {
+					continue
+				}
 				if resp.ChosenCipher != CipherAES128GCM && resp.ChosenCipher != CipherChaCha20Poly1305 {
 					continue
 				}
 				if cipherPref != CipherAuto && resp.ChosenCipher != cipherPref {
 					continue
 				}
+				// On resumption, silently ignore any self-signed response from an unknown server key
+				// so a LAN/on-path observer cannot abort Resume() before the real server replies.
+				if len(expectedServerPub) > 0 && !bytes.Equal(resp.PublicKey, expectedServerPub) {
+					continue
+				}
 
 				signedPortion := respBuf[:responderSignedFieldsLen]
 				var signBuf [responderSignedFieldsLen + sha256.Size]byte
 				if !ed25519.Verify(resp.PublicKey, responderSignedMessage(signBuf[:0], signedPortion, req[longHeaderLen:]), resp.Signature) {
+					badVerifyCount++
+					if badVerifyCount >= maxHandshakeVerifyFailures {
+						return nil, nil, [32]byte{}, ErrInvalidSignature
+					}
 					continue
 				}
-				// Cryptographically bound to our exact Init transcript: now enforce peer identity & params.
+				// Cryptographically bound to our exact Init transcript: now enforce caller key pin.
 				if verifyPeer != nil {
 					if err := verifyPeer(ed25519.PublicKey(resp.PublicKey)); err != nil {
 						return nil, nil, [32]byte{}, err
 					}
-				}
-				if nonce != 0 && resp.Nonce != nonce {
-					return nil, nil, [32]byte{}, ErrInvalidNonce
-				}
-				if sid != 0 && resp.SessionID != sid {
-					return nil, nil, [32]byte{}, ErrSessionIDMismatch
 				}
 
 				keysHash := computeKeysTranscript(req[longHeaderLen:], signedPortion)
@@ -412,6 +424,7 @@ func (d *dialer) resume(conn net.Conn) error {
 		d.PrivateKey,
 		s.CipherSuite(),
 		s.config.VerifyPeerKey,
+		d.responderPublicKey[:],
 	)
 	if err != nil {
 		return err

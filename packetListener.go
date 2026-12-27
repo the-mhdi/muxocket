@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"net"
 	"net/netip"
 	"os"
@@ -13,7 +14,11 @@ import (
 	"time"
 )
 
-const maxPacketQueueDepth = 4096
+const (
+	maxPacketQueueBytes = 4 * 1024 * 1024 // 4 MiB slab cap per datagram subConn across all MTUs
+	minPacketQueueDepth = 256
+	maxPacketQueueDepth = 4096
+)
 
 // ============================================================================
 // VIRTUAL DATAGRAM CONNECTION ADAPTER (packetSubConn)
@@ -22,10 +27,11 @@ const maxPacketQueueDepth = 4096
 // ============================================================================
 
 type packetSubConn struct {
-	ln          *Listener
-	remoteAddr  net.Addr
-	udpAddrPort netip.AddrPort
-	sessionID   uint64
+	ln            *Listener
+	remoteAddr    net.Addr
+	udpAddrPort   netip.AddrPort
+	sessionID     uint64
+	maxQueueDepth int
 
 	queue     RingBuffer
 	readMu    sync.Mutex
@@ -38,6 +44,31 @@ type packetSubConn struct {
 	closed         atomic.Bool
 }
 
+func packetSubConnQueueDepth(ln *Listener) int {
+	if ln == nil || ln.mtu <= 0 {
+		return maxPacketQueueDepth
+	}
+	bufSize := ln.mtu
+	if ln.udpConn == nil {
+		bufSize += 64
+	}
+	if bufSize > MaxAllocSize {
+		bufSize = MaxAllocSize
+	}
+	slabSize := 1
+	if bufSize > 1 {
+		slabSize = 1 << bits.Len32(uint32(bufSize-1))
+	}
+	depth := maxPacketQueueBytes / slabSize
+	if depth < minPacketQueueDepth {
+		depth = minPacketQueueDepth
+	}
+	if depth > maxPacketQueueDepth {
+		depth = maxPacketQueueDepth
+	}
+	return depth
+}
+
 func newPacketSubConn(ln *Listener, raddr net.Addr) *packetSubConn {
 	var uap netip.AddrPort
 	if u, ok := raddr.(*net.UDPAddr); ok {
@@ -48,13 +79,14 @@ func newPacketSubConn(ln *Listener, raddr net.Addr) *packetSubConn {
 
 func newSessionPacketSubConn(ln *Listener, sid uint64, raddr net.Addr, uap netip.AddrPort) *packetSubConn {
 	return &packetSubConn{
-		ln:          ln,
-		remoteAddr:  raddr,
-		udpAddrPort: uap,
-		sessionID:   sid,
-		queue:       NewBufferRing(MinChunkCap),
-		notify:      make(chan struct{}, 1),
-		die:         make(chan struct{}),
+		ln:            ln,
+		remoteAddr:    raddr,
+		udpAddrPort:   uap,
+		sessionID:     sid,
+		maxQueueDepth: packetSubConnQueueDepth(ln),
+		queue:         NewBufferRing(MinChunkCap),
+		notify:        make(chan struct{}, 1),
+		die:           make(chan struct{}),
 	}
 }
 
@@ -144,7 +176,7 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 }
 
 func isPacketHandshake(data []byte) bool {
-	if len(data) < longHeaderLen+MinInitiatorHandshakeLen || len(data) > longHeaderLen+MaxHandshakeLen {
+	if len(data) < longHeaderLen+MinResumptionHandshakeLen || len(data) > longHeaderLen+MaxHandshakeLen {
 		return false
 	}
 	if data[0] != longPktHandshakeInit || data[1] != PROTOCOL_VERSION {
@@ -217,7 +249,7 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 
 	// Step 2: Stateless DoS & MaxSessions gate for fresh (non-resumption) sessions.
 	if parsedMsg.SessionID == 0 {
-		if ln.isAtMaxSessions() || (cap(ln.acceptChan) > 0 && len(ln.acceptChan) >= cap(ln.acceptChan)) {
+		if parsedMsg.Nonce != 0 || ln.isAtMaxSessions() || (cap(ln.acceptChan) > 0 && len(ln.acceptChan) >= cap(ln.acceptChan)) {
 			return
 		}
 		if ln.retry != nil {
@@ -525,7 +557,11 @@ func (s *packetSubConn) feed(buffer *[]byte) error {
 		return io.ErrClosedPipe
 	}
 
-	if !s.queue.TryPush(*buffer, buffer, maxPacketQueueDepth) {
+	depth := s.maxQueueDepth
+	if depth <= 0 {
+		depth = maxPacketQueueDepth
+	}
+	if !s.queue.TryPush(*buffer, buffer, depth) {
 		return io.ErrShortBuffer
 	}
 

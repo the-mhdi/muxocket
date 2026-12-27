@@ -1863,9 +1863,7 @@ func TestV3_Audit_S6_KeyPhaseFloodAndMonotonicity(t *testing.T) {
 	if _, _, err := sCrypto.unprotectAndOpen(makePkt(cCrypto, 5), ShortHeaderBaseLen); err == nil {
 		t.Fatal("stale PN=5 should NOT be allowed to promote Key Phase")
 	}
-	sCrypto.rxMu.Lock()
-	genAfterStale := sCrypto.rxCur.gen
-	sCrypto.rxMu.Unlock()
+	genAfterStale := sCrypto.rxState.Load().cur.gen
 	if genAfterStale != 0 {
 		t.Fatalf("stale PN promoted rxCur.gen to %d", genAfterStale)
 	}
@@ -1894,7 +1892,10 @@ func TestV3_Audit_S6_KeyPhaseFloodAndMonotonicity(t *testing.T) {
 	}
 
 	// 3. Unit check: AEAD integrity failure limit triggers ErrIntegrityLimitExceeded
-	sCrypto.rxDecryptFailures.Store(maxDecryptFailures)
+	if sCrypto.integrityLimit != integrityLimitAES128GCM {
+		t.Fatalf("AES-128-GCM integrity limit = %d, want RFC 9001 2^52", sCrypto.integrityLimit)
+	}
+	sCrypto.rxDecryptFailures.Store(sCrypto.integrityLimit)
 	tampered := makePkt(cCrypto, pn+100)
 	tampered[len(tampered)-1] ^= 0xFF
 	if _, _, err := sCrypto.unprotectAndOpen(tampered, ShortHeaderBaseLen); !errors.Is(err, ErrIntegrityLimitExceeded) {
@@ -2293,7 +2294,7 @@ func TestV3_Audit_S11_ReplayWindow4096_And_Zeroize(t *testing.T) {
 	if pc.txCur.Load().secret != zeros {
 		t.Fatal("txCur.secret not zeroized")
 	}
-	if pc.rxCur.secret != zeros {
+	if pc.rxState.Load().cur.secret != zeros {
 		t.Fatal("rxCur.secret not zeroized")
 	}
 }
@@ -2383,5 +2384,380 @@ func TestV3_Audit_ReorderToRing_NoDropOrDeadlockAtSessionCap(t *testing.T) {
 	_ = s.Close()
 	if rem := s.recvBuffered.Load(); rem != 0 {
 		t.Fatalf("recvBuffered leaked: %d", rem)
+	}
+}
+
+// ============================================================================
+// FINAL AUDIT REMEDIATION TESTS (SEC-1..SEC-7, MEM-1..MEM-3, PERF-1..PERF-4)
+// ============================================================================
+
+// SEC-1: RFC 9001 Section 6.6 integrity limits (2^52 AES-128-GCM, 2^36 ChaCha20-Poly1305)
+// prevent off-path forged-packet sprays from killing active datagram sessions.
+func TestV3_FinalAudit_SEC1_RFC9001IntegrityLimits(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	for _, tc := range []struct {
+		name  string
+		suite CipherSuite
+		want  uint64
+	}{
+		{"AES-128-GCM", CipherAES128GCM, integrityLimitAES128GCM},
+		{"ChaCha20-Poly1305", CipherChaCha20Poly1305, integrityLimitChaCha20Poly1305},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cPriv, _ := generateEphemeralX25519()
+			sPriv, _ := generateEphemeralX25519()
+			h := sha256.Sum256([]byte(tc.name))
+			pc, err := newPacketCrypto(tc.suite, sPriv, cPriv.PublicKey().Bytes(), h[:], false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pc.integrityLimit != tc.want {
+				t.Fatalf("integrityLimit=%d, want %d", pc.integrityLimit, tc.want)
+			}
+			// Simulate 2000 forged packets: must return ErrDecryptFailed, never ErrIntegrityLimitExceeded.
+			for i := 0; i < 2000; i++ {
+				if err := pc.recordDecryptFailure(); !errors.Is(err, ErrDecryptFailed) {
+					t.Fatalf("premature integrity limit at %d: %v", i, err)
+				}
+			}
+			// Only crossing RFC limit triggers ErrIntegrityLimitExceeded.
+			pc.rxDecryptFailures.Store(tc.want)
+			if err := pc.recordDecryptFailure(); !errors.Is(err, ErrIntegrityLimitExceeded) {
+				t.Fatalf("expected ErrIntegrityLimitExceeded at RFC limit, got %v", err)
+			}
+		})
+	}
+}
+
+// SEC-2: Saturating retryManager.curSpent must evict FIFO instead of globally
+// locking out legitimate clients for 17s, while still rejecting replays.
+func TestV3_FinalAudit_SEC2_RetrySpentTableNoGlobalLockout(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	rm := newRetryManager(RetryAlways, 1)
+	addr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}
+	uap := addr.AddrPort()
+
+	// Pre-fill curSpent to exact saturation cap using synthetic spent keys.
+	rm.spentMu.Lock()
+	rm.curSpent = make(map[uint64]struct{}, maxSpentRetrySalts)
+	rm.curRing = make([]uint64, maxSpentRetrySalts)
+	for i := 0; i < maxSpentRetrySalts; i++ {
+		k := uint64(i + 1)
+		rm.curSpent[k] = struct{}{}
+		rm.curRing[i] = k
+	}
+	rm.spentMu.Unlock()
+
+	// A legitimate client with a fresh valid Retry token MUST still succeed!
+	tok := rm.issueToken(addr, uap)
+	if !rm.verifyToken(tok[:], addr, uap) {
+		t.Fatal("saturated curSpent globally locked out legitimate Retry token")
+	}
+	// Immediate replay of that same fresh token MUST still be rejected!
+	if rm.verifyToken(tok[:], addr, uap) {
+		t.Fatal("replayed Retry token succeeded after FIFO eviction")
+	}
+	// Table size MUST remain strictly bounded at maxSpentRetrySalts.
+	rm.spentMu.Lock()
+	n := len(rm.curSpent)
+	rm.spentMu.Unlock()
+	if n > maxSpentRetrySalts {
+		t.Fatalf("curSpent grew beyond cap: %d > %d", n, maxSpentRetrySalts)
+	}
+}
+
+// SEC-3: On datagram Resume(), self-signed attacker PKT_HANDSHAKE_RESP packets
+// must be ignored rather than aborting Resume(), and forged floods must be capped.
+func TestV3_FinalAudit_SEC3_DatagramResumeIgnoresSelfSignedAttacker(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.AllowConnectionResumption = true
+	cfg.ConnectionResumeTimeout = 3 * time.Second
+	cfg.StatelessRetry = RetryNever // isolate responder-race check from Retry RTT
+	cfg.RetransmitTimeout = 30 * time.Millisecond
+
+	pconn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := ListenPacket(pconn, 1400, cfg)
+	if err != nil {
+		pconn.Close()
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvCh := make(chan *Session, 1)
+	go func() {
+		if s, err := ln.Accept(); err == nil {
+			srvCh <- s
+		}
+	}()
+
+	raw1, err := net.Dial("udp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := DialConfig(raw1, cfg)
+	if err != nil {
+		raw1.Close()
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	srv := <-srvCh
+	defer srv.Close()
+
+	// Relay for Resume() that injects a validly self-signed attacker PKT_HANDSHAKE_RESP
+	// right before forwarding the real server response.
+	relay, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	srvSock, err := net.Dial("udp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvSock.Close()
+
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		buf := make([]byte, 2048)
+		n, cliAddr, err := relay.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		initPayload := buf[longHeaderLen:n]
+		parsed, err := parseInitiatorHandshakeMessage(initPayload)
+		if err != nil {
+			return
+		}
+		// Attacker generates their own Ed25519 + X25519 keys and signs a valid Resp over client's exact Init!
+		_, atkPriv, _ := ed25519.GenerateKey(rand.Reader)
+		atkEph, _ := generateEphemeralX25519()
+		fakeResp, _ := ln.buildResponderHandshake(parsed.SessionID, parsed.Nonce, cli.CipherSuite(), atkEph.PublicKey().Bytes(), atkPriv, initPayload)
+		_, _ = relay.WriteTo(fakeResp, cliAddr)
+
+		// Now forward real Init to server and relay authentic Resp.
+		if _, err := srvSock.Write(buf[:n]); err != nil {
+			return
+		}
+		rn, err := srvSock.Read(buf)
+		if err != nil {
+			return
+		}
+		_, _ = relay.WriteTo(buf[:rn], cliAddr)
+	}()
+
+	resumeConn, err := net.Dial("udp", relay.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Resume(resumeConn); err != nil {
+		resumeConn.Close()
+		t.Fatalf("Resume aborted by self-signed attacker Resp instead of ignoring it: %v", err)
+	}
+	<-relayDone
+}
+
+// SEC-4: Resumption PKT_HANDSHAKE_INIT must omit the static client Ed25519 PublicKey
+// from the wire so passive observers cannot correlate sessions across IP/MAC migrations.
+func TestV3_FinalAudit_SEC4_ResumptionOmitsCleartextPublicKey(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	freshPkt, err := BuildInitiatorHandshake(0, 0, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(freshPkt, pub) {
+		t.Fatal("fresh handshake should include initiator PublicKey")
+	}
+
+	resumePkt, err := BuildInitiatorHandshake(0x123456789ABCDEF0, 1, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(resumePkt, pub) {
+		t.Fatal("resumption handshake leaked static client PublicKey in cleartext")
+	}
+	if gotLen := len(resumePkt) - longHeaderLen; gotLen != MinResumptionHandshakeLen {
+		t.Fatalf("resumption payload len=%d, want %d", gotLen, MinResumptionHandshakeLen)
+	}
+}
+
+// SEC-7: Jumbo MTU subConn queue depth scales by 4 MiB byte cap, and >MaxInt32 windows clamp safely.
+func TestV3_FinalAudit_SEC7_JumboQueueDepthAndWindowClamp(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	lnStd := &Listener{mtu: 1500}
+	lnJumbo := &Listener{mtu: 9000}
+	if d := packetSubConnQueueDepth(lnStd); d != 2048 {
+		t.Fatalf("1500B MTU queue depth=%d, want 2048 (4 MiB / 2 KiB)", d)
+	}
+	if d := packetSubConnQueueDepth(lnJumbo); d != 256 {
+		t.Fatalf("9000B Jumbo MTU queue depth=%d, want 256 (4 MiB / 16 KiB)", d)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	cfg := DefaultConfig()
+	cfg.KeepAlive = false
+	cfg.InitialStreamWindow = 0xFFFFFFFF
+	cfg.InitialSessionWindow = 0xFFFFFFFF
+	s := NewSession(c1, cfg)
+	defer s.Close()
+
+	if !s.flow.enabled || s.flow.initialWindow != math.MaxInt32 {
+		t.Fatalf("overflowing InitialSessionWindow broke SessionFlow: enabled=%v win=%d", s.flow.enabled, s.flow.initialWindow)
+	}
+}
+
+type closeTrackTCPConn struct {
+	*net.TCPConn
+	closed atomic.Bool
+}
+
+func (c *closeTrackTCPConn) Close() error {
+	c.closed.Store(true)
+	return c.TCPConn.Close()
+}
+
+// MEM-1: With LingerOnCloseSession=true, receiving peer GOAWAY on streamReadLoop must
+// still drain and close the underlying TCP socket rather than leaking the FD.
+func TestV3_FinalAudit_MEM1_LingerOnClose_PeerGoAwayClosesSocket(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawLn.Close()
+
+	accepted := make(chan *net.TCPConn, 1)
+	go func() {
+		c, err := rawLn.Accept()
+		if err == nil {
+			accepted <- c.(*net.TCPConn)
+		}
+	}()
+
+	cliRaw, err := net.Dial("tcp", rawLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvRaw := <-accepted
+
+	trackedSrv := &closeTrackTCPConn{TCPConn: srvRaw}
+	cfg := DefaultConfig()
+	cfg.KeepAlive = false
+	cfg.LingerOnCloseSession = true
+	cfg.LingerCloseTimeout = 200 * time.Millisecond
+
+	sSrv := NewSession(trackedSrv, cfg)
+	sCli := NewSession(cliRaw, cfg)
+
+	// Client gracefully closes -> sends GOAWAY to server's streamReadLoop.
+	_ = sCli.Close()
+
+	select {
+	case <-sSrv.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("server session did not close on peer GOAWAY")
+	}
+
+	// Underlying TCP socket on server MUST be closed promptly after linger drain!
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if trackedSrv.closed.Load() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("FD leak: LingerOnCloseSession + peer GOAWAY exited streamReadLoop without closing TCP socket")
+}
+
+// MEM-2: After pc.zeroize(), unprotectAndOpen must return ErrSessionClosed and
+// never derive fresh non-zero keys from zeroed secrets.
+func TestV3_FinalAudit_MEM2_PostZeroizeNoKeyDerivation(t *testing.T) {
+	cPriv, _ := generateEphemeralX25519()
+	sPriv, _ := generateEphemeralX25519()
+	h := sha256.Sum256([]byte("mem2"))
+	cCrypto, _ := newPacketCrypto(CipherAES128GCM, cPriv, sPriv.PublicKey().Bytes(), h[:], true)
+	sCrypto, _ := newPacketCrypto(CipherAES128GCM, sPriv, cPriv.PublicKey().Bytes(), h[:], false)
+
+	_ = cCrypto.initiateKeyUpdate()
+	wire := sealTestPacket(cCrypto, 0x1234, 1, []byte{frameTypePing, 1, 2, 3, 4})
+
+	sCrypto.zeroize()
+	if _, _, err := sCrypto.unprotectAndOpen(wire, ShortHeaderBaseLen); !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("expected ErrSessionClosed after zeroize, got %v", err)
+	}
+	var zeros [32]byte
+	if st := sCrypto.rxState.Load(); st.next.secret != zeros {
+		t.Fatal("rxNext.secret non-zero after zeroize")
+	}
+}
+
+// MEM-3: In unreliable mode, dropping an incoming frame due to ErrShortBuffer
+// must still credit SessionFlow so session send credits are never permanently lost.
+func TestV3_FinalAudit_MEM3_UnreliableShortBufferCreditsSession(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	cfg := DefaultConfig()
+	cfg.Reliability = false
+	cfg.KeepAlive = false
+	cfg.InitialStreamWindow = 16 * 1024
+	cfg.InitialSessionWindow = 64 * 1024
+	cfg.MaxFrameDataSize = 8 * 1024
+
+	s := NewSession(c1, cfg)
+	defer s.Close()
+
+	ch, _ := s.OpenChannel("unrel")
+	// Fill ch.ring to maxRecvBytes (32 KiB)
+	for i := 0; i < 4; i++ {
+		p := defaultAllocator.Get(8 * 1024)
+		if err := ch.feed(p); err != nil {
+			_ = defaultAllocator.Put(p)
+			t.Fatal(err)
+		}
+	}
+
+	beforeRead := s.flow.totalRead.Load()
+	// Feed one more STREAM frame via processPacketFrames -> hits ErrShortBuffer and must credit session!
+	framePayload := appendStreamFrame(nil, ch.id, 0, make([]byte, 4096), false, false)
+	s.processPacketFrames(framePayload, nil, 1)
+
+	if got := s.flow.totalRead.Load(); got != beforeRead+4096 {
+		t.Fatalf("unreliable ErrShortBuffer did not credit SessionFlow: totalRead=%d want %d", got, beforeRead+4096)
+	}
+}
+
+// PERF-1: Default TCP frame payload (16320B) + v3 Short Header + AEAD tag fits inside
+// a 16 KiB allocator slab (not 32 KiB), cutting default TCP receive-ring RAM in half.
+func TestV3_FinalAudit_PERF1_DefaultTCPFrameFits16KiBSlab(t *testing.T) {
+	if DEFAULT_MAX_FRAME_DATA_LEN != 16320 {
+		t.Fatalf("DEFAULT_MAX_FRAME_DATA_LEN=%d, want 16320", DEFAULT_MAX_FRAME_DATA_LEN)
+	}
+	// Worst-case TCP packet size for a single default DATA frame:
+	// MaxShortHeaderLen (17) + STREAM frame hdr (~10B) + 16320 + AEADTagSize (16) = 16363 <= 16384.
+	worstWire := MaxShortHeaderLen + encodedStreamFrameSize(0xFFFFFFFF, 0, int(DEFAULT_MAX_FRAME_DATA_LEN), false, true) + AEADTagSize
+	p := defaultAllocator.Get(worstWire)
+	defer defaultAllocator.Put(p)
+	if cap(*p) != 16*1024 {
+		t.Fatalf("default TCP packet (%dB) spilled into %dB slab instead of 16 KiB", worstWire, cap(*p))
 	}
 }

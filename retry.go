@@ -49,9 +49,12 @@ type retryManager struct {
 	hasPrev     bool
 	lastRotated time.Time
 
-	// Two-generation bounded single-use token tracker (prevents Retry token replay within TTL).
+	// Two-generation bounded single-use token tracker with FIFO eviction on saturation
+	// (prevents Retry token replay within TTL without allowing global saturation lockout).
 	spentMu         sync.Mutex
 	curSpent        map[uint64]struct{}
+	curRing         []uint64
+	curRingPos      int
 	prevSpent       map[uint64]struct{}
 	lastSpentRotate int64
 
@@ -229,6 +232,8 @@ func (rm *retryManager) consumeSpentToken(token []byte, nowSec int64) bool {
 	if nowSec-rm.lastSpentRotate >= retryTokenTTLSec+2 {
 		rm.prevSpent = rm.curSpent
 		rm.curSpent = nil
+		rm.curRing = nil
+		rm.curRingPos = 0
 		rm.lastSpentRotate = nowSec
 	}
 	if rm.curSpent != nil {
@@ -241,14 +246,23 @@ func (rm *retryManager) consumeSpentToken(token []byte, nowSec int64) bool {
 			return false
 		}
 	}
-	if len(rm.curSpent) >= maxSpentRetrySalts {
-		// Fail closed if table is saturated within a single 15s window.
-		return false
-	}
 	if rm.curSpent == nil {
 		rm.curSpent = make(map[uint64]struct{}, 64)
 	}
+	if len(rm.curSpent) >= maxSpentRetrySalts {
+		// Evict oldest spent salt (FIFO) instead of locking out all legitimate clients globally.
+		oldest := rm.curRing[rm.curRingPos]
+		delete(rm.curSpent, oldest)
+		rm.curRing[rm.curRingPos] = key
+		rm.curRingPos++
+		if rm.curRingPos >= len(rm.curRing) {
+			rm.curRingPos = 0
+		}
+		rm.curSpent[key] = struct{}{}
+		return true
+	}
 	rm.curSpent[key] = struct{}{}
+	rm.curRing = append(rm.curRing, key)
 	return true
 }
 

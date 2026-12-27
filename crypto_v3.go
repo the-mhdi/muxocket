@@ -40,8 +40,10 @@ const (
 
 	// Default automatic key-update interval (well below RFC 9001 Section 6.6 2^23 AES-GCM limit).
 	defaultKeyUpdatePackets uint64 = 1 << 22
-	// RFC 9001 Section 6.6 integrity failure limit (conservative threshold well below 2^52).
-	maxDecryptFailures uint64 = 1 << 20
+	// RFC 9001 Section 6.6 AEAD integrity failure limits (forged packets across all keys).
+	// Kept at RFC bounds so an off-path observer of cleartext SessionID cannot DoS-kill a session.
+	integrityLimitAES128GCM        uint64 = 1 << 52
+	integrityLimitChaCha20Poly1305 uint64 = 1 << 36
 	// Peer-initiated Key Phase update rate limit (prevents per-packet HKDF CPU DoS).
 	maxKeyUpdatesPerSec = 4
 )
@@ -402,6 +404,16 @@ func (kg *aeadKeyGen) zeroize() {
 	}
 }
 
+// rxKeyState is an immutable snapshot of receive key generations published via
+// atomic.Pointer so steady-state unprotectAndOpen is completely lock-free.
+type rxKeyState struct {
+	cur        *aeadKeyGen
+	prev       *aeadKeyGen
+	next       *aeadKeyGen
+	curStartPN uint64
+	closed     bool
+}
+
 // packetCrypto manages per-session RFC 9001 AEAD + Header Protection + Key Phase + Anti-Replay.
 type packetCrypto struct {
 	suite            CipherSuite
@@ -417,15 +429,14 @@ type packetCrypto struct {
 	closed           bool
 
 	rxMu              sync.Mutex
-	rxCur             *aeadKeyGen
-	rxPrev            *aeadKeyGen
-	rxNext            *aeadKeyGen
-	rxCurPhaseStartPN uint64
+	rxState           atomic.Pointer[rxKeyState] // lock-free read on hot RX path
 	rxKeyUpdateWinSec int64
 	rxKeyUpdateWinCnt int
-	rxReplay          replayWindow
-	rxNonce           [12]byte // single-reader scratch avoids cipher.AEAD interface escape
+	rxReplay          replayWindow  // owned exclusively by single Session.readLoop goroutine
+	rxReplayLargest   atomic.Uint64 // atomic mirror for rekeyOnResumption
+	rxNonce           [12]byte      // single-reader scratch avoids cipher.AEAD interface escape
 	rxDecryptFailures atomic.Uint64
+	integrityLimit    uint64
 
 	// Tracked atomically for read-only stats / tests.
 	txKeyPhase atomic.Uint64
@@ -500,15 +511,19 @@ func newPacketCrypto(
 		return nil, err
 	}
 
+	intLim := integrityLimitAES128GCM
+	if suite == CipherChaCha20Poly1305 {
+		intLim = integrityLimitChaCha20Poly1305
+	}
 	pc := &packetCrypto{
 		suite:          suite,
 		txHP:           txHP,
 		rxHP:           rxHP,
-		rxCur:          rxCur,
-		rxNext:         rxNext,
 		keyUpdateLimit: defaultKeyUpdatePackets,
+		integrityLimit: intLim,
 	}
 	pc.txCur.Store(txCur)
+	pc.rxState.Store(&rxKeyState{cur: rxCur, next: rxNext})
 	copy(pc.baseMasterSecret[:], master)
 	wipeBytes(shared)
 	wipeBytes(master)
@@ -531,9 +546,18 @@ func (pc *packetCrypto) zeroize() {
 	if cur := pc.txCur.Load(); cur != nil {
 		cur.zeroize()
 	}
-	pc.rxCur.zeroize()
-	pc.rxPrev.zeroize()
-	pc.rxNext.zeroize()
+	if st := pc.rxState.Load(); st != nil {
+		st.cur.zeroize()
+		st.prev.zeroize()
+		st.next.zeroize()
+		pc.rxState.Store(&rxKeyState{
+			cur:        st.cur,
+			prev:       st.prev,
+			next:       st.next,
+			curStartPN: st.curStartPN,
+			closed:     true,
+		})
+	}
 	pc.rxMu.Unlock()
 	pc.txMu.Unlock()
 }
@@ -604,11 +628,12 @@ func (pc *packetCrypto) rekeyOnResumption(
 	// even if an earlier automatic key-update packet was lost before disconnect.
 	phase := (resumeNonce & 1) == 1
 	oldTX := pc.txCur.Load()
+	oldRX := pc.rxState.Load()
 	newTX, err := deriveAEADKeyGen(pc.suite, txSec, phase, oldTX.gen+1)
 	if err != nil {
 		return err
 	}
-	newRX, err := deriveAEADKeyGen(pc.suite, rxSec, phase, pc.rxCur.gen+1)
+	newRX, err := deriveAEADKeyGen(pc.suite, rxSec, phase, oldRX.cur.gen+1)
 	if err != nil {
 		return err
 	}
@@ -624,11 +649,13 @@ func (pc *packetCrypto) rekeyOnResumption(
 	pc.txKeyPhase.Store(newTX.gen)
 	oldTX.zeroize()
 
-	pc.rxPrev.zeroize()
-	pc.rxPrev = pc.rxCur
-	pc.rxCur = newRX
-	pc.rxNext = newRXNext
-	pc.rxCurPhaseStartPN = pc.rxReplay.largest
+	oldRX.prev.zeroize()
+	pc.rxState.Store(&rxKeyState{
+		cur:        newRX,
+		prev:       oldRX.cur,
+		next:       newRXNext,
+		curStartPN: pc.rxReplayLargest.Load(),
+	})
 	return nil
 }
 
@@ -727,19 +754,23 @@ func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint
 	}
 	truncatedPN := readTruncatedPN(pkt[pnOffset:hdrLen], pnLen)
 
-	pc.rxMu.Lock()
+	// Lock-free hot RX path: rxReplay is owned exclusively by the single Session.readLoop
+	// goroutine, and rxState is published atomically on rare key updates / resumption / close.
+	st := pc.rxState.Load()
+	if st == nil || st.closed {
+		return nil, 0, ErrSessionClosed
+	}
+
 	pn := decodePacketNumber(pc.rxReplay.largest, pc.rxReplay.initialized, truncatedPN, pnLen)
 	if !pc.rxReplay.check(pn) {
-		pc.rxMu.Unlock()
 		return nil, 0, ErrReplayPacket
 	}
 
 	// RFC 9001 Section 6.1: Only a packet strictly newer than largest received PN may promote keys.
 	allowPromote := !pc.rxReplay.initialized || pn > pc.rxReplay.largest
-	cur := pc.rxCur
-	prev := pc.rxPrev
-	next := pc.rxNext
-	pc.rxMu.Unlock()
+	cur := st.cur
+	prev := st.prev
+	next := st.next
 
 	aad := pkt[:hdrLen]
 	ct := pkt[hdrLen:]
@@ -806,50 +837,71 @@ func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint
 		return nil, 0, pc.recordDecryptFailure()
 	}
 
-	// Authentication succeeded: commit replay window, rate-limit Key Phase promotion,
-	// and expire obsolete rxPrev keys for post-compromise forward secrecy.
-	pc.rxMu.Lock()
-	if !pc.rxReplay.check(pn) {
-		pc.rxMu.Unlock()
-		return nil, 0, ErrReplayPacket
-	}
-	if usedNext && pc.rxNext == primary {
-		nowSec := time.Now().Unix()
-		if pc.rxKeyUpdateWinSec != nowSec {
-			pc.rxKeyUpdateWinSec = nowSec
-			pc.rxKeyUpdateWinCnt = 1
-		} else {
-			pc.rxKeyUpdateWinCnt++
-			if pc.rxKeyUpdateWinCnt > maxKeyUpdatesPerSec {
-				pc.rxMu.Unlock()
-				return nil, 0, ErrKeyUpdateRateLimit
+	// Authentication succeeded: commit replay window; acquire rxMu ONLY on rare Key Phase
+	// promotion or one-time expiry of obsolete rxPrev keys (RFC 9001 Section 6.5).
+	if usedNext {
+		pc.rxMu.Lock()
+		curSt := pc.rxState.Load()
+		if pc.closed || curSt == nil || curSt.closed {
+			pc.rxMu.Unlock()
+			return nil, 0, ErrSessionClosed
+		}
+		if curSt.next == primary {
+			nowSec := time.Now().Unix()
+			if pc.rxKeyUpdateWinSec != nowSec {
+				pc.rxKeyUpdateWinSec = nowSec
+				pc.rxKeyUpdateWinCnt = 1
+			} else {
+				pc.rxKeyUpdateWinCnt++
+				if pc.rxKeyUpdateWinCnt > maxKeyUpdatesPerSec {
+					pc.rxMu.Unlock()
+					return nil, 0, ErrKeyUpdateRateLimit
+				}
 			}
-		}
-		pc.rxReplay.record(pn)
-		pc.rxPrev.zeroize()
-		pc.rxPrev = pc.rxCur
-		pc.rxCur = primary
-		pc.rxCurPhaseStartPN = pn
-		if nn, err := primary.nextKeyGen(pc.suite); err == nil {
-			pc.rxNext = nn
+			pc.rxReplay.record(pn)
+			pc.rxReplayLargest.Store(pc.rxReplay.largest)
+			curSt.prev.zeroize()
+			var nn *aeadKeyGen
+			if derived, derr := primary.nextKeyGen(pc.suite); derr == nil {
+				nn = derived
+			}
+			pc.rxState.Store(&rxKeyState{
+				cur:        primary,
+				prev:       curSt.cur,
+				next:       nn,
+				curStartPN: pn,
+			})
 		} else {
-			pc.rxNext = nil
+			pc.rxReplay.record(pn)
+			pc.rxReplayLargest.Store(pc.rxReplay.largest)
 		}
-	} else {
-		pc.rxReplay.record(pn)
-		// Discard rxPrev once replay window has completely moved past its generation (RFC 9001 Section 6.5).
-		if pc.rxPrev != nil && pc.rxReplay.largest > pc.rxCurPhaseStartPN+replayWindowSize {
-			pc.rxPrev.zeroize()
-			pc.rxPrev = nil
-		}
+		pc.rxMu.Unlock()
+		return plain, pn, nil
 	}
-	pc.rxMu.Unlock()
+
+	pc.rxReplay.record(pn)
+	pc.rxReplayLargest.Store(pc.rxReplay.largest)
+
+	if prev != nil && pc.rxReplay.largest > st.curStartPN+replayWindowSize {
+		pc.rxMu.Lock()
+		curSt := pc.rxState.Load()
+		if !pc.closed && curSt != nil && !curSt.closed && curSt.prev != nil && pc.rxReplay.largest > curSt.curStartPN+replayWindowSize {
+			curSt.prev.zeroize()
+			pc.rxState.Store(&rxKeyState{
+				cur:        curSt.cur,
+				prev:       nil,
+				next:       curSt.next,
+				curStartPN: curSt.curStartPN,
+			})
+		}
+		pc.rxMu.Unlock()
+	}
 
 	return plain, pn, nil
 }
 
 func (pc *packetCrypto) recordDecryptFailure() error {
-	if pc.rxDecryptFailures.Add(1) > maxDecryptFailures {
+	if pc.rxDecryptFailures.Add(1) > pc.integrityLimit {
 		return ErrIntegrityLimitExceeded
 	}
 	return ErrDecryptFailed

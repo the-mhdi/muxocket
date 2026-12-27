@@ -41,7 +41,9 @@ const (
 )
 
 const (
-	DEFAULT_MAX_FRAME_DATA_LEN   uint32 = 16 << 10
+	// 16320B leaves 64B headroom for v3 Short Header + AEAD tag so full default TCP
+	// packets fit inside a 16 KiB slab instead of spilling into the 32 KiB pool bucket.
+	DEFAULT_MAX_FRAME_DATA_LEN   uint32 = (16 << 10) - 64
 	DEFAULT_MAX_FRAME_LEN        uint32 = DEFAULT_MAX_FRAME_DATA_LEN + FrameHeaderLen
 	DEFAULT_MAX_CHANNEL_DATA_LEN uint32 = DEFAULT_MAX_FRAME_DATA_LEN
 	DEFAULT_MIN_FRAME_LEN        uint32 = ShortHeaderBaseLen + 1
@@ -247,9 +249,13 @@ func newSession(conn io.ReadWriteCloser, cfg *Config, id uint64, crypto *packetC
 	}
 	if cfg.InitialStreamWindow == 0 {
 		cfg.InitialStreamWindow = DefaultInitialStreamWindow
+	} else if cfg.InitialStreamWindow > math.MaxInt32 {
+		cfg.InitialStreamWindow = math.MaxInt32
 	}
 	if cfg.InitialSessionWindow == 0 {
 		cfg.InitialSessionWindow = DefaultInitialSessionWindow
+	} else if cfg.InitialSessionWindow > math.MaxInt32 {
+		cfg.InitialSessionWindow = math.MaxInt32
 	}
 	if cfg.SystemPacketReadBuffer == 0 {
 		cfg.SystemPacketReadBuffer = DefaultSystemPacketReadBuffer
@@ -923,7 +929,10 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 	pos := 0
 	ackEliciting := false
 	acceptPacket := true
-	now := time.Now()
+	var now time.Time
+	if s.config.Reliability {
+		now = time.Now()
+	}
 	var af ackFrame
 
 	for pos < len(plain) {
@@ -941,6 +950,9 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 			}
 			pos += n
 			if lr := s.getRecovery(); lr != nil {
+				if now.IsZero() {
+					now = time.Now()
+				}
 				var nextPN uint64
 				if s.writer != nil {
 					nextPN = s.writer.txPN.Load()
@@ -1012,7 +1024,7 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 						if !ch.feedReliablePayload(offset, payload, slab, uint32(dataLen)) {
 							acceptPacket = false
 						}
-					} else if err := ch.feedPayload(payload, slab); err == io.ErrClosedPipe {
+					} else if err := ch.feedPayload(payload, slab); err != nil {
 						s.creditDiscarded(uint32(dataLen))
 					}
 				} else {
@@ -1024,9 +1036,7 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 						}
 					} else if err := ch.feed(pCopy); err != nil {
 						_ = defaultAllocator.Put(pCopy)
-						if err == io.ErrClosedPipe {
-							s.creditDiscarded(uint32(dataLen))
-						}
+						s.creditDiscarded(uint32(dataLen))
 					}
 				}
 			}
@@ -1257,6 +1267,9 @@ func (s *Session) streamReadLoop(c io.ReadWriteCloser) {
 			_ = defaultAllocator.Put(pBuf)
 		}
 		if closed {
+			if s.lingering.Load() {
+				s.drainLingeringStream(c)
+			}
 			return
 		}
 		if malformed {
