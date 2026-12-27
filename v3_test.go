@@ -2761,3 +2761,81 @@ func TestV3_FinalAudit_PERF1_DefaultTCPFrameFits16KiBSlab(t *testing.T) {
 		t.Fatalf("default TCP packet (%dB) spilled into %dB slab instead of 16 KiB", worstWire, cap(*p))
 	}
 }
+
+// TestAdaptiveAckDecimation verifies that ackTracker uses base ratio (2) during
+// slow start, decimates to 10 once steady-state in-order streaming is reached,
+// immediately drops back on loss/reordering, and never decimates explicit ratio 1.
+func TestAdaptiveAckDecimation(t *testing.T) {
+	now := time.Now()
+	var af ackFrame
+
+	// 1. Default ratio=2: first 63 in-order packets ACK every 2 packets.
+	at := newAckTracker(2)
+	acksBeforeRamp := 0
+	for pn := uint64(0); pn < 62; pn++ {
+		if at.record(pn, now, true) {
+			acksBeforeRamp++
+			at.buildAckFrame(now, &af)
+		}
+	}
+	if acksBeforeRamp != 31 {
+		t.Fatalf("slow-start phase expected 31 ACKs for 62 packets (ratio 2), got %d", acksBeforeRamp)
+	}
+
+	// Cross threshold (64 in-order packets) and flush any pending ACK, then send 16
+	// consecutive in-order packets -> steady-state ratio 8 produces exactly 2 ACKs.
+	for pn := uint64(62); pn < 64; pn++ {
+		at.record(pn, now, true)
+	}
+	at.buildAckFrame(now, &af)
+	acksSteady := 0
+	for pn := uint64(64); pn < 80; pn++ {
+		if at.record(pn, now, true) {
+			acksSteady++
+			at.buildAckFrame(now, &af)
+		}
+	}
+	if acksSteady != 2 {
+		t.Fatalf("steady-state phase expected 2 ACKs for 16 in-order packets (ratio 8), got %d", acksSteady)
+	}
+
+	// Delayed-ACK timer expiry (e.g. small CWND / BBR ProbeRTT) sends the delayed ACK
+	// and immediately resets decimation back to base ratio 2.
+	if !at.onDelayedAckTimeout() {
+		t.Fatal("onDelayedAckTimeout unexpectedly reported closed")
+	}
+	at.buildAckFrame(now, &af)
+	if at.record(80, now, true) {
+		t.Fatal("expected delayed ACK on 1st packet after timeout reset")
+	}
+	if !at.record(81, now, true) {
+		t.Fatal("expected immediate ACK on 2nd packet after timeout reset (base ratio 2)")
+	}
+	at.buildAckFrame(now, &af)
+
+	// Introduce a gap (skip pn=82, receive pn=83): must ACK immediately and reset inOrderPackets!
+	if !at.record(83, now, true) {
+		t.Fatal("expected immediate ACK on out-of-order gap")
+	}
+	at.buildAckFrame(now, &af)
+	// Fill gap pn=82: still out-of-order -> immediate ACK, and subsequent in-order resumes ratio 2.
+	if !at.record(82, now, true) {
+		t.Fatal("expected immediate ACK when filling gap")
+	}
+	at.buildAckFrame(now, &af)
+	if at.record(84, now, true) {
+		t.Fatal("expected delayed ACK on 1st post-recovery packet")
+	}
+	if !at.record(85, now, true) {
+		t.Fatal("expected immediate ACK on 2nd post-recovery packet (back to base ratio 2)")
+	}
+
+	// 2. Explicit ratio=1 must never decimate.
+	at1 := newAckTracker(1)
+	for pn := uint64(0); pn < 100; pn++ {
+		if !at1.record(pn, now, true) {
+			t.Fatalf("ratio=1 unexpectedly delayed ACK at pn=%d", pn)
+		}
+		at1.buildAckFrame(now, &af)
+	}
+}

@@ -452,8 +452,15 @@ func (b *bbrCC) targetCWND(gain float64) int {
 	}
 	bdp := float64(bw) * b.minRTT.Seconds()
 	w := int(bdp*gain) + 3*b.mss
-	if w < b.minWindow {
-		w = b.minWindow
+	// In active sending modes (Startup/Drain/ProbeBW), keep at least initialWindow
+	// (10*MSS) of ACK-aggregation headroom so ultra-low-RTT links do not starve
+	// delayed/decimated ACKs or GSO bursts. ProbeRTT still clamps to minWindow (4*MSS).
+	floor := b.minWindow
+	if b.mode != bbrProbeRTT && floor < b.initialWindow {
+		floor = b.initialWindow
+	}
+	if w < floor {
+		w = floor
 	}
 	if w > maxCongestionWindow {
 		w = maxCongestionWindow

@@ -108,6 +108,11 @@ func (r *rttStats) lossDelay() time.Duration {
 // RECEIVER SACK TRACKER (0-alloc fixed-capacity sorted intervals)
 // ============================================================================
 
+const (
+	ackDecimationStart   = 64 // switch to decimated ACKs after initial slow-start ramp-up
+	maxDecimatedAckRatio = 8  // steady-state in-order ACK decimation (<= initial CWND of 10 pkts)
+)
+
 type ackTracker struct {
 	mu                sync.Mutex
 	ranges            [maxAckRanges]ackRange // descending by high: ranges[0].high == largest
@@ -115,7 +120,9 @@ type ackTracker struct {
 	largestTime       time.Time
 	ackElicitingSince int
 	ackRatio          int
+	inOrderPackets    int
 	ackPending        atomic.Bool
+	ackTimerArmed     atomic.Bool
 	ackTimer          atomic.Pointer[time.Timer]
 	closed            bool
 }
@@ -128,7 +135,7 @@ func newAckTracker(ackRatio int) ackTracker {
 }
 
 // record adds pn into the SACK interval list. Returns true if an ACK should be
-// sent immediately (gap/out-of-order detected, or StreamingAckRatio reached).
+// sent immediately (gap/out-of-order detected, or effective ACK ratio reached).
 func (at *ackTracker) record(pn uint64, now time.Time, ackEliciting bool) (immediate bool) {
 	at.mu.Lock()
 	defer at.mu.Unlock()
@@ -153,14 +160,28 @@ func (at *ackTracker) record(pn uint64, now time.Time, ackEliciting bool) (immed
 		at.insertLocked(pn)
 	}
 
+	if outOfOrder || at.rangeCount > 1 {
+		// Any loss/reordering immediately drops back to rapid ACKs for fast recovery.
+		at.inOrderPackets = 0
+		if ackEliciting {
+			at.ackElicitingSince++
+			return true
+		}
+		return false
+	}
+
 	if !ackEliciting {
 		return false
 	}
 	at.ackElicitingSince++
-	if outOfOrder || at.rangeCount > 1 || at.ackElicitingSince >= at.ackRatio {
-		return true
+	if at.inOrderPackets < ackDecimationStart {
+		at.inOrderPackets++
 	}
-	return false
+	effRatio := at.ackRatio
+	if effRatio >= 2 && at.inOrderPackets >= ackDecimationStart && effRatio < maxDecimatedAckRatio {
+		effRatio = maxDecimatedAckRatio
+	}
+	return at.ackElicitingSince >= effRatio
 }
 
 func (at *ackTracker) insertLocked(pn uint64) {
@@ -228,9 +249,21 @@ func (at *ackTracker) buildAckFrame(now time.Time, out *ackFrame) bool {
 	return true
 }
 
+func (at *ackTracker) onDelayedAckTimeout() bool {
+	at.mu.Lock()
+	at.ackTimerArmed.Store(false)
+	closed := at.closed
+	// Delayed-ACK timer firing means the sender paused with fewer than effRatio
+	// packets in flight (e.g., BBR ProbeRTT or small CWND): drop back to base ratio.
+	at.inOrderPackets = 0
+	at.mu.Unlock()
+	return !closed
+}
+
 func (at *ackTracker) close() {
 	at.mu.Lock()
 	at.closed = true
+	at.ackTimerArmed.Store(false)
 	t := at.ackTimer.Swap(nil)
 	at.mu.Unlock()
 	if t != nil {

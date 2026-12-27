@@ -320,6 +320,96 @@ func (p *ethPort) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return len(b), nil
 }
 
+// HeaderHeadroom implements PacketHeaderHeadroom.
+func (p *ethPort) HeaderHeadroom() int { return ethHeaderLen + ethLenFieldSize }
+
+// ReadPacketRaw implements RawPacketReader (zero-memmove L2 frame read + no net.Addr on data path).
+func (p *ethPort) ReadPacketRaw(dst []byte) (int, int, error) {
+	if p.closed.Load() {
+		return 0, 0, net.ErrClosed
+	}
+
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	if dlNs := p.readDeadlineNs.Load(); dlNs != 0 {
+		d := time.Until(time.Unix(0, dlNs))
+		if d <= 0 {
+			return 0, 0, os.ErrDeadlineExceeded
+		}
+		timer = time.NewTimer(d)
+		defer timer.Stop()
+		timerCh = timer.C
+	}
+
+	for {
+		var pBuf *[]byte
+		select {
+		case <-p.die:
+			return 0, 0, net.ErrClosed
+		case <-timerCh:
+			return 0, 0, os.ErrDeadlineExceeded
+		case pBuf = <-p.in:
+		}
+
+		frame := *pBuf
+		if len(frame) < ethMinWireFrame ||
+			binary.BigEndian.Uint16(frame[12:14]) != ethEtherTypeMuxocket {
+			ethFramePool.Put(pBuf)
+			continue
+		}
+		if frame[0] != p.mac[0] || frame[1] != p.mac[1] || frame[2] != p.mac[2] ||
+			frame[3] != p.mac[3] || frame[4] != p.mac[4] || frame[5] != p.mac[5] {
+			ethFramePool.Put(pBuf)
+			continue
+		}
+
+		payLen := int(binary.BigEndian.Uint16(frame[14:16]))
+		total := ethHeaderLen + ethLenFieldSize + payLen
+		if payLen == 0 || total > len(frame) || total > len(dst) {
+			ethFramePool.Put(pBuf)
+			continue
+		}
+
+		copy(dst[:total], frame[:total])
+		ethFramePool.Put(pBuf)
+		return ethHeaderLen + ethLenFieldSize, payLen, nil
+	}
+}
+
+// ResolveSourceAddr implements PacketSourceResolver (invoked ONLY on handshakes/resumptions).
+func (p *ethPort) ResolveSourceAddr(rawFrame []byte) net.Addr {
+	if len(rawFrame) < ethHeaderLen {
+		return nil
+	}
+	var srcKey [6]byte
+	copy(srcKey[:], rawFrame[6:12])
+	return p.sw.lookupAddr(srcKey)
+}
+
+type ethPeerWriter struct {
+	port   *ethPort
+	dstKey [6]byte
+}
+
+func (w *ethPeerWriter) Write(b []byte) (int, error) {
+	if w.port.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if err := w.port.sw.sendWireFrame(w.port.mac, w.dstKey, b); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+// NewPeerWriter implements PeerWriterFactory for pre-bound zero-alloc L2 TX.
+func (p *ethPort) NewPeerWriter(raddr net.Addr) (io.Writer, error) {
+	ea, ok := raddr.(*ethAddr)
+	if !ok || ea == nil || len(ea.mac) < 6 {
+		return nil, errors.New("ethernet NewPeerWriter requires *ethAddr")
+	}
+	return &ethPeerWriter{port: p, dstKey: macKey(ea.mac)}, nil
+}
+
 func (p *ethPort) Close() error {
 	p.closeOnce.Do(func() {
 		p.closed.Store(true)
@@ -355,16 +445,22 @@ func (p *ethPort) SetWriteDeadline(t time.Time) error { return nil }
 type ethClientConn struct {
 	port   *ethPort
 	remote *ethAddr
+	dstKey [6]byte
 }
 
 func (sw *ethSwitch) dialConn(srcMAC, dstMAC net.HardwareAddr) *ethClientConn {
 	return &ethClientConn{
 		port:   sw.attach(srcMAC),
 		remote: newEthAddr(dstMAC),
+		dstKey: macKey(dstMAC),
 	}
 }
 
 func (c *ethClientConn) MaxDatagramSize() int { return c.port.sw.mtu }
+func (c *ethClientConn) HeaderHeadroom() int  { return c.port.HeaderHeadroom() }
+func (c *ethClientConn) ReadPacketRaw(dst []byte) (int, int, error) {
+	return c.port.ReadPacketRaw(dst)
+}
 
 func (c *ethClientConn) Read(b []byte) (int, error) {
 	n, _, err := c.port.ReadFrom(b)
@@ -372,7 +468,13 @@ func (c *ethClientConn) Read(b []byte) (int, error) {
 }
 
 func (c *ethClientConn) Write(b []byte) (int, error) {
-	return c.port.WriteTo(b, c.remote)
+	if c.port.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if err := c.port.sw.sendWireFrame(c.port.mac, c.dstKey, b); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 func (c *ethClientConn) Close() error                       { return c.port.Close() }
@@ -1238,4 +1340,252 @@ func BenchmarkEthernet_Handshake(b *testing.B) {
 	b.StopTimer()
 	_ = ln.Close()
 	<-accDone
+}
+
+// ============================================================================
+// L2 ZERO-ALLOC FAST-PATH INTERFACE TESTS (RawPacketReader / PacketSourceResolver / PeerWriterFactory)
+// ============================================================================
+
+type instrumentedEthPort struct {
+	*ethPort
+	readFromCalls      atomic.Int64
+	readRawCalls       atomic.Int64
+	resolveAddrCalls   atomic.Int64
+	writeToCalls       atomic.Int64
+	newPeerWriterCalls atomic.Int64
+	peerWriteCalls     atomic.Int64
+}
+
+func (p *instrumentedEthPort) ReadFrom(b []byte) (int, net.Addr, error) {
+	p.readFromCalls.Add(1)
+	return p.ethPort.ReadFrom(b)
+}
+
+func (p *instrumentedEthPort) ReadPacketRaw(dst []byte) (int, int, error) {
+	p.readRawCalls.Add(1)
+	return p.ethPort.ReadPacketRaw(dst)
+}
+
+func (p *instrumentedEthPort) ResolveSourceAddr(rawFrame []byte) net.Addr {
+	p.resolveAddrCalls.Add(1)
+	return p.ethPort.ResolveSourceAddr(rawFrame)
+}
+
+func (p *instrumentedEthPort) WriteTo(b []byte, addr net.Addr) (int, error) {
+	p.writeToCalls.Add(1)
+	return p.ethPort.WriteTo(b, addr)
+}
+
+type countingWriter struct {
+	io.Writer
+	count *atomic.Int64
+}
+
+func (w *countingWriter) Write(b []byte) (int, error) {
+	w.count.Add(1)
+	return w.Writer.Write(b)
+}
+
+func (p *instrumentedEthPort) NewPeerWriter(raddr net.Addr) (io.Writer, error) {
+	p.newPeerWriterCalls.Add(1)
+	w, err := p.ethPort.NewPeerWriter(raddr)
+	if err != nil {
+		return nil, err
+	}
+	return &countingWriter{Writer: w, count: &p.peerWriteCalls}, nil
+}
+
+// TestL2FastPath_LazySourceAddr_And_PeerWriter proves that ListenPacket:
+//  1. Uses ReadPacketRaw exclusively (ReadFrom == 0).
+//  2. Invokes ResolveSourceAddr ONLY for handshake & resumption packets (never for 1-RTT data).
+//  3. Binds a PeerWriter once per session/resumption and routes all server TX through it (WriteTo == 0).
+func TestL2FastPath_LazySourceAddr_And_PeerWriter(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	sw := newEthSwitch(ethStandardMTU, true)
+	srvMAC := makeTestMAC(0x01)
+	cliMAC := makeTestMAC(0x02)
+
+	srvPort := &instrumentedEthPort{ethPort: sw.attach(srvMAC)}
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.KeepAlive = false
+	cfg.StatelessRetry = RetryNever
+	cfg.AllowConnectionResumption = true
+
+	ln, err := ListenPacket(srvPort, ethStandardMTU, cfg)
+	if err != nil {
+		_ = srvPort.Close()
+		t.Fatalf("ListenPacket failed: %v", err)
+	}
+	defer ln.Close()
+
+	cliConn1 := sw.dialConn(cliMAC, srvMAC)
+	cli, err := DialConfig(cliConn1, cfg)
+	if err != nil {
+		_ = cliConn1.Close()
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer cli.Close()
+
+	srv, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("Accept failed: %v", err)
+	}
+	defer srv.Close()
+
+	chCli, err := cli.OpenChannel("l2fast")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chSrv, err := srv.OpenChannel("l2fast")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Transfer 64 KiB (dozens of 1-RTT DATA and ACK packets) both ways.
+	const totalBytes = 64 * 1024
+	payload := make([]byte, totalBytes)
+	_, _ = rand.Read(payload)
+
+	done := make(chan error, 1)
+	go func() {
+		got := make([]byte, totalBytes)
+		if _, err := io.ReadFull(chSrv, got); err != nil {
+			done <- err
+			return
+		}
+		if !bytes.Equal(got, payload) {
+			done <- errors.New("payload mismatch")
+			return
+		}
+		_, err := chSrv.Write(got[:4096])
+		done <- err
+	}()
+
+	if _, err := chCli.Write(payload); err != nil {
+		t.Fatalf("client Write failed: %v", err)
+	}
+	reply := make([]byte, 4096)
+	if _, err := io.ReadFull(chCli, reply); err != nil {
+		t.Fatalf("client ReadFull reply failed: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("server transfer failed: %v", err)
+	}
+
+	// Verify resumption from the same MAC also triggers lazy ResolveSourceAddr + NewPeerWriter once.
+	_ = cliConn1.Close()
+	cliConn2 := sw.dialConn(cliMAC, srvMAC)
+	defer cliConn2.Close()
+	if err := cli.Resume(cliConn2); err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+
+	msg := []byte("post-resume-l2-fast-path")
+	go func() { _, _ = chCli.Write(msg) }()
+	gotPost := make([]byte, len(msg))
+	if _, err := io.ReadFull(chSrv, gotPost); err != nil {
+		t.Fatalf("post-resume ReadFull failed: %v", err)
+	}
+	if !bytes.Equal(gotPost, msg) {
+		t.Fatalf("post-resume mismatch: got %q want %q", gotPost, msg)
+	}
+
+	if got := srvPort.readFromCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 legacy ReadFrom calls, got %d", got)
+	}
+	if got := srvPort.readRawCalls.Load(); got < 40 {
+		t.Fatalf("expected >=40 ReadPacketRaw calls for 64KiB transfer, got %d", got)
+	}
+	if got := srvPort.resolveAddrCalls.Load(); got != 2 {
+		t.Fatalf("expected ResolveSourceAddr called exactly 2 times (init + resume), got %d", got)
+	}
+	if got := srvPort.newPeerWriterCalls.Load(); got != 2 {
+		t.Fatalf("expected NewPeerWriter called exactly 2 times (init + resume), got %d", got)
+	}
+	if got := srvPort.writeToCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 legacy WriteTo calls (all TX via PeerWriter), got %d", got)
+	}
+	if got := srvPort.peerWriteCalls.Load(); got < 10 {
+		t.Fatalf("expected >=10 PeerWriter.Write calls, got %d", got)
+	}
+}
+
+type faultyRawL2Conn struct {
+	addr    *ethAddr
+	results []struct {
+		off, length int
+		payload     []byte
+		err         error
+	}
+	idx int
+}
+
+func (f *faultyRawL2Conn) Read(b []byte) (int, error) { return 0, io.EOF }
+func (f *faultyRawL2Conn) ReadPacketRaw(dst []byte) (int, int, error) {
+	if f.idx >= len(f.results) {
+		return 0, 0, io.EOF
+	}
+	r := f.results[f.idx]
+	f.idx++
+	if r.err != nil {
+		return 0, 0, r.err
+	}
+	if r.off >= 0 && r.length > 0 && r.off+r.length <= len(dst) {
+		copy(dst[r.off:r.off+r.length], r.payload)
+	}
+	return r.off, r.length, nil
+}
+func (f *faultyRawL2Conn) Write(b []byte) (int, error)        { return len(b), nil }
+func (f *faultyRawL2Conn) Close() error                       { return nil }
+func (f *faultyRawL2Conn) LocalAddr() net.Addr                { return f.addr }
+func (f *faultyRawL2Conn) RemoteAddr() net.Addr               { return f.addr }
+func (f *faultyRawL2Conn) SetDeadline(_ time.Time) error      { return nil }
+func (f *faultyRawL2Conn) SetReadDeadline(_ time.Time) error  { return nil }
+func (f *faultyRawL2Conn) SetWriteDeadline(_ time.Time) error { return nil }
+func (f *faultyRawL2Conn) MaxDatagramSize() int               { return 1500 }
+func (f *faultyRawL2Conn) HeaderHeadroom() int                { return 32 }
+
+// TestL2FastPath_MalformedOffsets_SafeDrop verifies out-of-bounds (offset, length)
+// returned by a custom RawPacketReader are safely skipped without panicking or
+// corrupting allocator slabs.
+func TestL2FastPath_MalformedOffsets_SafeDrop(t *testing.T) {
+	validPayload := []byte("valid-after-bad-offsets")
+	conn := &faultyRawL2Conn{
+		addr: newEthAddr(makeTestMAC(0x55)),
+		results: []struct {
+			off, length int
+			payload     []byte
+			err         error
+		}{
+			{off: -1, length: 10},       // negative offset
+			{off: 16, length: 0},        // zero length
+			{off: 16, length: -5},       // negative length
+			{off: 999999, length: 10},   // off+len > len(dst)
+			{off: 32, length: len(validPayload), payload: validPayload},
+		},
+	}
+
+	dc, ok := wrapTransport(conn).(*datagramConn)
+	if !ok {
+		t.Fatal("expected *datagramConn for RawPacketReader conn")
+	}
+	if dc.headroom != 32 {
+		t.Fatalf("expected headroom=32 from HeaderHeadroom(), got %d", dc.headroom)
+	}
+
+	data, head, err := dc.ReadPacket()
+	if err != nil {
+		t.Fatalf("ReadPacket failed: %v", err)
+	}
+	if !bytes.Equal(data, validPayload) {
+		t.Fatalf("got %q want %q", data, validPayload)
+	}
+	if &data[0] != &(*head)[32] {
+		t.Fatalf("expected zero-memmove slice at offset 32")
+	}
+	if err := defaultAllocator.Put(head); err != nil {
+		t.Fatalf("Put(head) failed: %v", err)
+	}
 }

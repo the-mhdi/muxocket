@@ -495,11 +495,26 @@ func (d *dialer) autoResume() {
 
 type datagramConn struct {
 	net.Conn
-	readMu  sync.Mutex
-	buf     []byte
-	r, w    int
-	maxOut  atomic.Int32
-	isRawIP bool
+	readMu      sync.Mutex
+	buf         []byte
+	r, w        int
+	maxOut      atomic.Int32
+	isRawIP     bool
+	rawReader   RawPacketReader
+	batchReader BatchPacketReader
+	batchWriter BatchPacketWriter
+	headroom    int
+
+	// Client RX batching state (owned exclusively by Session.datagramReadLoop;
+	// cleaned up by releaseRxCache on datagramReadLoop exit).
+	udpGROInit bool
+	udpGRO     *udpGRORx
+	groData    []byte
+	groOff     int
+	groSeg     int
+	rxSlots    [maxRxBatchSize]RawPacketSlot
+	rxIdx      int
+	rxCount    int
 }
 
 func isDatagramNetwork(network string) bool {
@@ -521,17 +536,50 @@ type datagramMTUConn interface {
 	MaxDatagramSize() int
 }
 
+func isRawIPv4Conn(conn net.Conn) bool {
+	if ic, ok := conn.(*net.IPConn); ok {
+		if fam, ok := rawIPSocketFamily(ic); ok {
+			return fam == afInetFamily
+		}
+	}
+	la := conn.LocalAddr()
+	if la == nil {
+		return false
+	}
+	network := la.Network()
+	if !strings.HasPrefix(network, "ip") || strings.HasPrefix(network, "ip6") {
+		return false
+	}
+	if ia, ok := la.(*net.IPAddr); ok && ia != nil && len(ia.IP) > 0 {
+		return ia.IP.To4() != nil
+	}
+	return true
+}
+
 func wrapTransport(conn net.Conn) net.Conn {
 	if _, ok := conn.(*datagramConn); ok {
 		return conn
 	}
 	la := conn.LocalAddr()
 	mtuConn, hasMTU := conn.(datagramMTUConn)
+	rawReader, hasRawReader := conn.(RawPacketReader)
+	batchReader, hasBatchReader := conn.(BatchPacketReader)
 	isDgramNet := la != nil && isDatagramNetwork(la.Network())
-	if !isDgramNet && !hasMTU {
+	if !isDgramNet && !hasMTU && !hasRawReader && !hasBatchReader {
 		return conn
 	}
-	isRawIP := la != nil && strings.HasPrefix(la.Network(), "ip")
+	isRawIP := isRawIPv4Conn(conn)
+	if batchReader == nil && isRawIP {
+		batchReader = setupClientRawIPBatchRx(conn)
+	}
+	batchWriter := setupClientBatchTx(conn)
+
+	headroom := 0
+	if hh, ok := conn.(PacketHeaderHeadroom); ok && hh.HeaderHeadroom() > 0 {
+		headroom = hh.HeaderHeadroom()
+	} else if isRawIP || hasRawReader || batchReader != nil {
+		headroom = 64
+	}
 	maxOut := 1500 - 28
 	if hasMTU && mtuConn.MaxDatagramSize() > 0 {
 		maxOut = mtuConn.MaxDatagramSize()
@@ -539,9 +587,13 @@ func wrapTransport(conn net.Conn) net.Conn {
 		maxOut = 1500
 	}
 	dc := &datagramConn{
-		Conn:    conn,
-		buf:     make([]byte, defaultDatagramBufSize),
-		isRawIP: isRawIP,
+		Conn:        conn,
+		buf:         make([]byte, defaultDatagramBufSize),
+		isRawIP:     isRawIP,
+		rawReader:   rawReader,
+		batchReader: batchReader,
+		batchWriter: batchWriter,
+		headroom:    headroom,
 	}
 	dc.maxOut.Store(int32(maxOut))
 	return dc
@@ -554,6 +606,44 @@ func (c *datagramConn) setMaxOut(n int) {
 	c.maxOut.Store(int32(n))
 }
 
+func (c *datagramConn) canBatchWrite() bool {
+	return c.batchWriter != nil
+}
+
+func (c *datagramConn) WritePackets(pkts [][]byte) error {
+	if c.batchWriter != nil {
+		err := c.batchWriter.WritePackets(pkts)
+		if err != nil && isTransientDatagramErr(err) {
+			return nil
+		}
+		return err
+	}
+	for _, p := range pkts {
+		if _, err := c.Write(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *datagramConn) releaseRxCache() {
+	if c.udpGRO != nil {
+		c.udpGRO.close()
+		c.udpGRO = nil
+		c.groData = nil
+		c.groOff = 0
+		c.groSeg = 0
+	}
+	for i := range c.rxSlots {
+		if c.rxSlots[i].Buf != nil {
+			_ = defaultAllocator.Put(c.rxSlots[i].Buf)
+			c.rxSlots[i].Buf = nil
+		}
+	}
+	c.rxIdx = 0
+	c.rxCount = 0
+}
+
 func (c *datagramConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
 	if err != nil && isTransientDatagramErr(err) {
@@ -564,8 +654,8 @@ func (c *datagramConn) Write(b []byte) (int, error) {
 
 func (c *datagramConn) maxDatagramSize() int { return int(c.maxOut.Load()) }
 
-// readDatagram reads one complete datagram into dst (stripping raw IPv4 headers if needed).
-// Used during initiatorExchange so stray UDP datagrams can be cleanly discarded without
+// readDatagram reads one complete datagram into dst (stripping raw IPv4 or L2 headers if needed).
+// Used during initiatorExchange so stray datagrams can be cleanly discarded without
 // desynchronizing framing.
 func (c *datagramConn) readDatagram(dst []byte) (int, error) {
 	c.readMu.Lock()
@@ -578,6 +668,22 @@ func (c *datagramConn) readDatagram(dst []byte) (int, error) {
 	}
 
 	for {
+		if c.rawReader != nil {
+			off, length, err := c.rawReader.ReadPacketRaw(dst)
+			if err != nil {
+				if isTransientDatagramErr(err) {
+					continue
+				}
+				return 0, err
+			}
+			if off < 0 || length <= 0 || off+length > len(dst) {
+				continue
+			}
+			if off > 0 {
+				copy(dst[0:], dst[off:off+length])
+			}
+			return length, nil
+		}
 		n, err := c.Conn.Read(dst)
 		if err != nil {
 			if isTransientDatagramErr(err) {
@@ -588,9 +694,8 @@ func (c *datagramConn) readDatagram(dst []byte) (int, error) {
 		if n == 0 {
 			continue
 		}
-		if c.isRawIP && n >= 20 && (dst[0]>>4) == 4 {
-			ihl := int(dst[0]&0x0F) * 4
-			if ihl >= 20 && ihl <= n {
+		if c.isRawIP {
+			if ihl, ok := parseRawIPv4Header(dst[:n]); ok {
 				copy(dst[0:], dst[ihl:n])
 				n -= ihl
 			}
@@ -599,7 +704,7 @@ func (c *datagramConn) readDatagram(dst []byte) (int, error) {
 	}
 }
 
-// Read is used during the initiator handshake; strips raw IPv4 headers in-place.
+// Read is used during the initiator handshake; strips raw IPv4 or L2 headers in-place.
 func (c *datagramConn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
@@ -612,6 +717,20 @@ func (c *datagramConn) Read(b []byte) (int, error) {
 	}
 
 	for c.r == c.w {
+		if c.rawReader != nil {
+			off, length, err := c.rawReader.ReadPacketRaw(c.buf)
+			if err != nil {
+				if isTransientDatagramErr(err) {
+					continue
+				}
+				return 0, err
+			}
+			if off < 0 || length <= 0 || off+length > len(c.buf) {
+				continue
+			}
+			c.r, c.w = off, off+length
+			continue
+		}
 		n, err := c.Conn.Read(c.buf)
 		if err != nil {
 			if isTransientDatagramErr(err) {
@@ -621,9 +740,8 @@ func (c *datagramConn) Read(b []byte) (int, error) {
 		}
 
 		start := 0
-		if c.isRawIP && n >= 20 && (c.buf[0]>>4) == 4 {
-			ihl := int(c.buf[0]&0x0F) * 4
-			if ihl >= 20 && ihl <= n {
+		if c.isRawIP {
+			if ihl, ok := parseRawIPv4Header(c.buf[:n]); ok {
 				start = ihl
 			}
 		}
@@ -636,8 +754,8 @@ func (c *datagramConn) Read(b []byte) (int, error) {
 }
 
 // ReadPacket reads one complete datagram directly into a pooled allocator slab,
-// preserving datagram boundaries and eliminating double copies.
-func (c *datagramConn) ReadPacket() (*[]byte, error) {
+// preserving datagram boundaries and eliminating double copies (and L2/IPv4 header memmove).
+func (c *datagramConn) ReadPacket() ([]byte, *[]byte, error) {
 	c.readMu.Lock()
 	if c.r < c.w {
 		rem := c.w - c.r
@@ -646,7 +764,7 @@ func (c *datagramConn) ReadPacket() (*[]byte, error) {
 		c.r, c.w = 0, 0
 		c.buf = nil
 		c.readMu.Unlock()
-		return p, nil
+		return *p, p, nil
 	}
 	c.buf = nil // release handshake buffer once switched to ReadPacket
 	c.readMu.Unlock()
@@ -655,39 +773,127 @@ func (c *datagramConn) ReadPacket() (*[]byte, error) {
 	if readCap < 1500 {
 		readCap = 1500
 	}
-	if c.isRawIP {
-		readCap += 64
+	readCap += c.headroom
+	if readCap > MaxAllocSize {
+		readCap = MaxAllocSize
 	}
-	if readCap > maxUDPPayload {
-		readCap = maxUDPPayload
+
+	// Fast path A: Linux UDP_GRO coalesced RX (enabled lazily post-handshake so
+	// handshake reads into defaultDatagramBufSize never encounter MSG_TRUNC).
+	if !c.udpGROInit {
+		c.udpGROInit = true
+		c.udpGRO = setupClientUDPGRORx(c.Conn)
+	}
+	if c.udpGRO != nil {
+		for {
+			if c.groOff < len(c.groData) {
+				end := c.groOff + c.groSeg
+				if end > len(c.groData) {
+					end = len(c.groData)
+				}
+				seg := c.groData[c.groOff:end]
+				c.groOff = end
+				if len(seg) == 0 {
+					continue
+				}
+				p := defaultAllocator.Get(len(seg))
+				copy(*p, seg)
+				return *p, p, nil
+			}
+			raw, segSize, _, err := c.udpGRO.read()
+			if err != nil {
+				if isTransientDatagramErr(err) {
+					continue
+				}
+				return nil, nil, err
+			}
+			if len(raw) == 0 || segSize <= 0 {
+				continue
+			}
+			c.groData = raw
+			c.groOff = 0
+			c.groSeg = segSize
+		}
+	}
+
+	// Fast path B: BatchPacketReader (Raw IPv4 recvmmsg, AF_PACKET Ethernet recvmmsg, custom L2).
+	if c.batchReader != nil {
+		for {
+			for c.rxIdx < c.rxCount {
+				slot := &c.rxSlots[c.rxIdx]
+				pBuf := slot.Buf
+				off, length := slot.Offset, slot.Length
+				slot.Buf = nil
+				c.rxIdx++
+				if pBuf == nil {
+					continue
+				}
+				if off >= 0 && length > 0 && off+length <= len(*pBuf) {
+					return (*pBuf)[off : off+length], pBuf, nil
+				}
+				_ = defaultAllocator.Put(pBuf)
+			}
+
+			for i := range c.rxSlots {
+				if c.rxSlots[i].Buf == nil {
+					p := defaultAllocator.Get(readCap)
+					*p = (*p)[:readCap]
+					c.rxSlots[i].Buf = p
+				} else {
+					*c.rxSlots[i].Buf = (*c.rxSlots[i].Buf)[:readCap]
+				}
+			}
+			count, err := c.batchReader.ReadPacketsRaw(c.rxSlots[:])
+			if err != nil {
+				if isTransientDatagramErr(err) {
+					continue
+				}
+				return nil, nil, err
+			}
+			c.rxIdx = 0
+			c.rxCount = count
+		}
 	}
 
 	pBuf := defaultAllocator.Get(readCap)
 	*pBuf = (*pBuf)[:readCap]
 
 	for {
+		if c.rawReader != nil {
+			off, length, err := c.rawReader.ReadPacketRaw(*pBuf)
+			if err != nil {
+				if isTransientDatagramErr(err) {
+					continue
+				}
+				_ = defaultAllocator.Put(pBuf)
+				return nil, nil, err
+			}
+			if off < 0 || length <= 0 || off+length > len(*pBuf) {
+				continue
+			}
+			return (*pBuf)[off : off+length], pBuf, nil
+		}
+
 		n, err := c.Conn.Read(*pBuf)
 		if err != nil {
 			if isTransientDatagramErr(err) {
 				continue
 			}
 			_ = defaultAllocator.Put(pBuf)
-			return nil, err
+			return nil, nil, err
 		}
 		if n == 0 {
 			continue
 		}
 
-		if c.isRawIP && n >= 20 && ((*pBuf)[0]>>4) == 4 {
-			ihl := int((*pBuf)[0]&0x0F) * 4
-			if ihl >= 20 && ihl <= n {
-				copy((*pBuf)[0:], (*pBuf)[ihl:n])
-				n -= ihl
+		if c.isRawIP {
+			if ihl, ok := parseRawIPv4Header((*pBuf)[:n]); ok {
+				return (*pBuf)[ihl:n], pBuf, nil
 			}
 		}
 
 		*pBuf = (*pBuf)[:n]
-		return pBuf, nil
+		return *pBuf, pBuf, nil
 	}
 }
 

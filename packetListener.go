@@ -21,6 +21,77 @@ const (
 )
 
 // ============================================================================
+// OPTIONAL ZERO-ALLOC L2 / CUSTOM PACKET TRANSPORT INTERFACES
+// Any custom net.PacketConn or net.Conn (Ethernet/AF_PACKET, AF_XDP, TUN/TAP,
+// VLAN, Bluetooth L2CAP, LoRa, custom NICs) may implement these interfaces to
+// achieve 0-alloc, zero-memmove RX and pre-bound 0-alloc per-peer TX.
+// ============================================================================
+
+// RawPacketReader reads one complete L2/L3 frame directly into muXocket's pooled
+// slab dst and returns the (offset, length) of the muXocket payload inside dst
+// (0 <= offset, length > 0, offset+length <= len(dst)), avoiding L2-header
+// memmoves and per-packet net.Addr allocations on 1-RTT data packets.
+//
+// On ListenPacket, a net.PacketConn implementing RawPacketReader must also
+// implement PacketSourceResolver to lazily extract peer addresses on handshakes.
+type RawPacketReader interface {
+	ReadPacketRaw(dst []byte) (offset, length int, err error)
+}
+
+// PacketSourceResolver pairs with RawPacketReader on ListenPacket transports.
+// ResolveSourceAddr is invoked synchronously on the listener reader goroutine
+// ONLY for admitted handshake and resumption packets (never on 1-RTT data),
+// before the next ReadPacketRaw call. rawFrame is dst[:offset+length].
+type PacketSourceResolver interface {
+	ResolveSourceAddr(rawFrame []byte) net.Addr
+}
+
+// PeerWriterFactory is an optional interface that any custom net.PacketConn may
+// implement to bind a dedicated, zero-allocation io.Writer once per session or
+// resumption (pre-caching peer L2 headers, SockaddrLinklayer, and SyscallConn
+// callbacks instead of resolving net.Addr on every WriteTo).
+type PeerWriterFactory interface {
+	NewPeerWriter(raddr net.Addr) (io.Writer, error)
+}
+
+// PacketHeaderHeadroom is an optional interface that a RawPacketReader transport
+// may implement to specify extra buffer headroom beyond MTU for L2/L3 headers
+// (defaults to 64 bytes when RawPacketReader is implemented).
+type PacketHeaderHeadroom interface {
+	HeaderHeadroom() int
+}
+
+// BatchPacketWriter is an optional interface that a datagram io.Writer (or a
+// PeerWriter returned by PeerWriterFactory) may implement to transmit a burst
+// of datagrams in a single syscall (e.g. Linux UDP GSO UDP_SEGMENT or sendmmsg).
+//
+// WritePackets must send every packet in pkts[0..len(pkts)-1] in order.
+// Slices in pkts are packed contiguously inside one staging buffer so UDP GSO
+// transports can transmit equal-sized prefix runs with zero extra copy.
+type BatchPacketWriter interface {
+	WritePackets(pkts [][]byte) error
+}
+
+// RawPacketSlot describes one received datagram/frame inside a pooled slab
+// supplied by muXocket to BatchPacketReader.ReadPacketsRaw.
+type RawPacketSlot struct {
+	Buf    *[]byte // Pooled slab provided by muXocket; do not replace the pointer
+	Offset int     // Payload start offset within *Buf (e.g. 16 for Ethernet II)
+	Length int     // Payload byte length within *Buf
+}
+
+// BatchPacketReader is an optional interface that any custom L2/L3 net.PacketConn
+// or net.Conn (e.g. AF_PACKET Ethernet, AF_XDP, TUN/TAP) may implement to receive
+// up to len(slots) frames in a single syscall (e.g. Linux recvmmsg).
+//
+// muXocket pre-populates slots[i].Buf with pooled slabs sized to MTU+headroom.
+// Implementations fill up to len(slots) slabs, populate Offset and Length for
+// each received slot [0..n-1], and return n >= 1 (or n == 0 with non-nil err).
+type BatchPacketReader interface {
+	ReadPacketsRaw(slots []RawPacketSlot) (n int, err error)
+}
+
+// ============================================================================
 // VIRTUAL DATAGRAM CONNECTION ADAPTER (packetSubConn)
 // Bridges any PacketConn (UDP/Raw IP/Ethernet/etc.) into an io.ReadWriteCloser
 // stream for Session strictly by SessionID.
@@ -30,6 +101,10 @@ type packetSubConn struct {
 	ln            *Listener
 	remoteAddr    net.Addr
 	udpAddrPort   netip.AddrPort
+	udpBatch      *udpBatchTx
+	rawIP         *rawIPTx
+	peerWriter    io.Writer
+	peerBatch     BatchPacketWriter
 	sessionID     uint64
 	maxQueueDepth int
 
@@ -48,8 +123,8 @@ func packetSubConnQueueDepth(ln *Listener) int {
 	if ln == nil || ln.mtu <= 0 {
 		return maxPacketQueueDepth
 	}
-	bufSize := ln.mtu
-	if ln.udpConn == nil {
+	bufSize := ln.mtu + ln.headroom
+	if ln.headroom == 0 && ln.udpConn == nil {
 		bufSize += 64
 	}
 	if bufSize > MaxAllocSize {
@@ -78,10 +153,30 @@ func newPacketSubConn(ln *Listener, raddr net.Addr) *packetSubConn {
 }
 
 func newSessionPacketSubConn(ln *Listener, sid uint64, raddr net.Addr, uap netip.AddrPort) *packetSubConn {
+	var ub *udpBatchTx
+	var rtx *rawIPTx
+	var pw io.Writer
+	var pb BatchPacketWriter
+	if ln != nil {
+		if ln.udpConn != nil && uap.IsValid() {
+			ub = newUDPBatchTx(ln.udpConn, uap)
+		} else if ln.ipConn != nil {
+			rtx = newRawIPTx(ln.ipConn, raddr)
+		} else if ln.peerWriters != nil && raddr != nil {
+			if w, err := ln.peerWriters.NewPeerWriter(raddr); err == nil {
+				pw = w
+				pb, _ = w.(BatchPacketWriter)
+			}
+		}
+	}
 	return &packetSubConn{
 		ln:            ln,
 		remoteAddr:    raddr,
 		udpAddrPort:   uap,
+		udpBatch:      ub,
+		rawIP:         rtx,
+		peerWriter:    pw,
+		peerBatch:     pb,
 		sessionID:     sid,
 		maxQueueDepth: packetSubConnQueueDepth(ln),
 		queue:         NewBufferRing(MinChunkCap),
@@ -122,13 +217,16 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 	}
 
 	var udpConn *net.UDPConn
+	var udpGRO *udpGRORx
 	if u, ok := packetConn.(*net.UDPConn); ok {
 		udpConn = u
 		_ = u.SetReadBuffer(cfg.SystemPacketReadBuffer)
 		_ = u.SetWriteBuffer(cfg.SystemPacketWriteBuffer)
+		udpGRO = newUDPGRORx(u, true)
 	}
 
-	if ipConn, ok := packetConn.(*net.IPConn); ok {
+	ipConn, fastIPv4Read := setupRawIPListener(packetConn)
+	if ipConn != nil {
 		_ = ipConn.SetReadBuffer(cfg.SystemPacketReadBuffer)
 		_ = ipConn.SetWriteBuffer(cfg.SystemPacketWriteBuffer)
 	}
@@ -136,6 +234,34 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 	if ugConn, ok := packetConn.(*net.UnixConn); ok {
 		_ = ugConn.SetReadBuffer(cfg.SystemPacketReadBuffer)
 		_ = ugConn.SetWriteBuffer(cfg.SystemPacketWriteBuffer)
+	}
+
+	var rawReader RawPacketReader
+	var batchReader BatchPacketReader
+	var srcResolver PacketSourceResolver
+	if fastIPv4Read {
+		if rx := newRawIPv4BatchRx(ipConn); rx != nil {
+			batchReader = rx
+		}
+	} else if udpConn == nil {
+		if sr, ok := packetConn.(PacketSourceResolver); ok {
+			if br, ok := packetConn.(BatchPacketReader); ok {
+				batchReader = br
+				srcResolver = sr
+			}
+			if rr, ok := packetConn.(RawPacketReader); ok {
+				rawReader = rr
+				srcResolver = sr
+			}
+		}
+	}
+	peerWriters, _ := packetConn.(PeerWriterFactory)
+
+	headroom := 0
+	if hh, ok := packetConn.(PacketHeaderHeadroom); ok && hh.HeaderHeadroom() > 0 {
+		headroom = hh.HeaderHeadroom()
+	} else if udpConn == nil {
+		headroom = 64
 	}
 
 	maxSess := cfg.MaxSessions
@@ -153,6 +279,14 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 	ln := &Listener{
 		pconn:                     packetConn,
 		udpConn:                   udpConn,
+		udpGRO:                    udpGRO,
+		ipConn:                    ipConn,
+		fastIPv4Read:              fastIPv4Read,
+		rawReader:                 rawReader,
+		batchReader:               batchReader,
+		srcResolver:               srcResolver,
+		peerWriters:               peerWriters,
+		headroom:                  headroom,
 		sessionConfig:             cfg,
 		serverPrivKey:             serverPriv,
 		handshakeTimeout:          10 * time.Second,
@@ -173,6 +307,19 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 	go ln.packetReadLoop(MTU)
 
 	return ln, nil
+}
+
+// parseRawIPv4Header validates a raw AF_INET SOCK_RAW datagram (which on Linux
+// begins with the IPv4 header) and returns its header length in bytes (ihl >= 20).
+func parseRawIPv4Header(pkt []byte) (ihl int, ok bool) {
+	if len(pkt) < 20 || (pkt[0]>>4) != 4 {
+		return 0, false
+	}
+	ihl = int(pkt[0]&0x0F) * 4
+	if ihl < 20 || ihl > len(pkt) {
+		return 0, false
+	}
+	return ihl, true
 }
 
 func isPacketHandshake(data []byte) bool {
@@ -454,15 +601,183 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 	}
 }
 
+// dispatchPacket routes a single parsed datagram (either handshake/resumption or
+// 1-RTT Short-Header) and takes ownership of pBuf.
+func (ln *Listener) dispatchPacket(data []byte, pBuf *[]byte, rawFrame []byte, raddr net.Addr, udpAddrPort netip.AddrPort) {
+	if isPacketHandshake(data) {
+		initSID := binary.BigEndian.Uint64(data[longHeaderLen : longHeaderLen+8])
+		sem := ln.handshakeSem
+		if initSID != 0 {
+			sem = ln.resumeSem
+		} else if ln.isAtMaxSessions() || (cap(ln.acceptChan) > 0 && len(ln.acceptChan) >= cap(ln.acceptChan)) {
+			_ = defaultAllocator.Put(pBuf)
+			return
+		}
+		select {
+		case sem <- struct{}{}:
+			if ln.fastIPv4Read {
+				// Lazily extract source IPv4 from raw IPv4 header bytes [12:16]
+				// ONLY on admitted handshake/resumption packets (0 allocs on 1-RTT data & dropped floods).
+				srcIP := make(net.IP, 4)
+				copy(srcIP, rawFrame[12:16])
+				raddr = &net.IPAddr{IP: srcIP}
+			} else if ln.srcResolver != nil {
+				// Lazily extract L2/custom source address ONLY on admitted handshakes/resumptions.
+				raddr = ln.srcResolver.ResolveSourceAddr(rawFrame)
+				if raddr == nil {
+					<-sem
+					_ = defaultAllocator.Put(pBuf)
+					return
+				}
+			}
+			hsPayload := data[longHeaderLen:]
+			go func(payload []byte, p *[]byte, ra net.Addr, uap netip.AddrPort, s chan struct{}) {
+				var relOnce sync.Once
+				release := func() {
+					relOnce.Do(func() {
+						<-s
+						_ = defaultAllocator.Put(p)
+					})
+				}
+				defer release()
+				ln.handlePacketHandshake(payload, ra, uap, release)
+			}(hsPayload, pBuf, raddr, udpAddrPort, sem)
+		default:
+			_ = defaultAllocator.Put(pBuf)
+		}
+		return
+	}
+
+	if len(data) < ShortHeaderBaseLen || !isShortHeader(data[0]) {
+		_ = defaultAllocator.Put(pBuf)
+		return
+	}
+
+	sid := binary.BigEndian.Uint64(data[1:9])
+	if sid == 0 {
+		_ = defaultAllocator.Put(pBuf)
+		return
+	}
+
+	subConn := ln.getPeerConn(sid)
+	if subConn == nil || subConn.closed.Load() || subConn.feedPayload(data, pBuf) != nil {
+		_ = defaultAllocator.Put(pBuf)
+	}
+}
+
+func (ln *Listener) packetReadLoopUDPGRO(MTU int) {
+	defer ln.udpGRO.close()
+	for {
+		if ln.closed.Load() {
+			return
+		}
+		raw, segSize, udpAddrPort, err := ln.udpGRO.read()
+		if err != nil {
+			if ln.closed.Load() {
+				return
+			}
+			if isTransientDatagramErr(err) {
+				continue
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			ln.finishAccept(err)
+			return
+		}
+		if len(raw) == 0 || segSize <= 0 {
+			continue
+		}
+		for off := 0; off < len(raw); off += segSize {
+			end := off + segSize
+			if end > len(raw) {
+				end = len(raw)
+			}
+			seg := raw[off:end]
+			if len(seg) == 0 || len(seg) > MTU {
+				continue
+			}
+			pBuf := defaultAllocator.Get(len(seg))
+			copy(*pBuf, seg)
+			ln.dispatchPacket(*pBuf, pBuf, *pBuf, nil, udpAddrPort)
+		}
+	}
+}
+
+func (ln *Listener) packetReadLoopBatched(MTU, bufSize int) {
+	var slots [maxRxBatchSize]RawPacketSlot
+	defer func() {
+		for i := range slots {
+			if slots[i].Buf != nil {
+				_ = defaultAllocator.Put(slots[i].Buf)
+				slots[i].Buf = nil
+			}
+		}
+	}()
+
+	for {
+		if ln.closed.Load() {
+			return
+		}
+		for i := range slots {
+			if slots[i].Buf == nil {
+				p := defaultAllocator.Get(bufSize)
+				*p = (*p)[:bufSize]
+				slots[i].Buf = p
+			} else {
+				*slots[i].Buf = (*slots[i].Buf)[:bufSize]
+			}
+		}
+
+		count, err := ln.batchReader.ReadPacketsRaw(slots[:])
+		if err != nil {
+			if ln.closed.Load() {
+				return
+			}
+			if isTransientDatagramErr(err) {
+				continue
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			ln.finishAccept(err)
+			return
+		}
+
+		for i := 0; i < count; i++ {
+			pBuf := slots[i].Buf
+			off, length := slots[i].Offset, slots[i].Length
+			slots[i].Buf = nil
+			if pBuf == nil {
+				continue
+			}
+			if off < 0 || length <= 0 || length > MTU || off+length > len(*pBuf) {
+				_ = defaultAllocator.Put(pBuf)
+				continue
+			}
+			ln.dispatchPacket((*pBuf)[off:off+length], pBuf, (*pBuf)[:off+length], nil, netip.AddrPort{})
+		}
+	}
+}
+
 // packetReadLoop reads incoming datagrams and routes Short-Header packets strictly by SessionID (0-alloc fast path).
 func (ln *Listener) packetReadLoop(MTU int) {
-	bufSize := MTU
-	if ln.udpConn == nil {
-		// Leave headroom for raw IPv4 headers stripped by IPConn.ReadFrom.
+	if ln.udpGRO != nil {
+		ln.packetReadLoopUDPGRO(MTU)
+		return
+	}
+
+	bufSize := MTU + ln.headroom
+	if ln.headroom == 0 && ln.udpConn == nil {
 		bufSize = MTU + 64
 	}
 	if bufSize > MaxAllocSize {
 		bufSize = MaxAllocSize
+	}
+
+	if ln.batchReader != nil {
+		ln.packetReadLoopBatched(MTU, bufSize)
+		return
 	}
 
 	for {
@@ -473,12 +788,17 @@ func (ln *Listener) packetReadLoop(MTU int) {
 		*pBuf = (*pBuf)[:bufSize]
 
 		var n int
+		var rawOff, rawLen int
 		var raddr net.Addr
 		var udpAddrPort netip.AddrPort
 		var err error
 
 		if ln.udpConn != nil {
 			n, udpAddrPort, err = ln.udpConn.ReadFromUDPAddrPort(*pBuf)
+		} else if ln.fastIPv4Read {
+			n, err = ln.ipConn.Read(*pBuf)
+		} else if ln.rawReader != nil {
+			rawOff, rawLen, err = ln.rawReader.ReadPacketRaw(*pBuf)
 		} else {
 			n, raddr, err = ln.pconn.ReadFrom(*pBuf)
 		}
@@ -497,62 +817,47 @@ func (ln *Listener) packetReadLoop(MTU int) {
 			ln.finishAccept(err)
 			return
 		}
-		if n == 0 || n > MTU {
-			_ = defaultAllocator.Put(pBuf)
-			continue
-		}
 
-		*pBuf = (*pBuf)[:n]
-		data := *pBuf
-
-		if isPacketHandshake(data) {
-			initSID := binary.BigEndian.Uint64(data[longHeaderLen : longHeaderLen+8])
-			sem := ln.handshakeSem
-			if initSID != 0 {
-				sem = ln.resumeSem
-			} else if ln.isAtMaxSessions() || (cap(ln.acceptChan) > 0 && len(ln.acceptChan) >= cap(ln.acceptChan)) {
+		var data []byte
+		var rawFrame []byte
+		if ln.fastIPv4Read {
+			ihl, ok := parseRawIPv4Header((*pBuf)[:n])
+			if !ok {
 				_ = defaultAllocator.Put(pBuf)
 				continue
 			}
-			select {
-			case sem <- struct{}{}:
-				go func(p *[]byte, ra net.Addr, uap netip.AddrPort, s chan struct{}) {
-					var relOnce sync.Once
-					release := func() {
-						relOnce.Do(func() {
-							<-s
-							_ = defaultAllocator.Put(p)
-						})
-					}
-					defer release()
-					ln.handlePacketHandshake((*p)[longHeaderLen:], ra, uap, release)
-				}(pBuf, raddr, udpAddrPort, sem)
-			default:
+			data = (*pBuf)[ihl:n]
+			rawFrame = (*pBuf)[:n]
+			if len(data) == 0 || len(data) > MTU {
 				_ = defaultAllocator.Put(pBuf)
+				continue
 			}
-			continue
+		} else if ln.rawReader != nil {
+			if rawOff < 0 || rawLen <= 0 || rawLen > MTU || rawOff+rawLen > len(*pBuf) {
+				_ = defaultAllocator.Put(pBuf)
+				continue
+			}
+			data = (*pBuf)[rawOff : rawOff+rawLen]
+			rawFrame = (*pBuf)[:rawOff+rawLen]
+		} else {
+			if n == 0 || n > MTU {
+				_ = defaultAllocator.Put(pBuf)
+				continue
+			}
+			*pBuf = (*pBuf)[:n]
+			data = *pBuf
+			rawFrame = *pBuf
 		}
 
-		if n < ShortHeaderBaseLen || !isShortHeader(data[0]) {
-			_ = defaultAllocator.Put(pBuf)
-			continue
-		}
-
-		sid := binary.BigEndian.Uint64(data[1:9])
-		if sid == 0 {
-			_ = defaultAllocator.Put(pBuf)
-			continue
-		}
-
-		subConn := ln.getPeerConn(sid)
-
-		if subConn == nil || subConn.closed.Load() || subConn.feed(pBuf) != nil {
-			_ = defaultAllocator.Put(pBuf)
-		}
+		ln.dispatchPacket(data, pBuf, rawFrame, raddr, udpAddrPort)
 	}
 }
 
 func (s *packetSubConn) feed(buffer *[]byte) error {
+	return s.feedPayload(*buffer, buffer)
+}
+
+func (s *packetSubConn) feedPayload(payload []byte, head *[]byte) error {
 	if s.closed.Load() {
 		return io.ErrClosedPipe
 	}
@@ -561,7 +866,7 @@ func (s *packetSubConn) feed(buffer *[]byte) error {
 	if depth <= 0 {
 		depth = maxPacketQueueDepth
 	}
-	if !s.queue.TryPush(*buffer, buffer, depth) {
+	if !s.queue.TryPush(payload, head, depth) {
 		return io.ErrShortBuffer
 	}
 
@@ -687,47 +992,79 @@ func (s *packetSubConn) Read(b []byte) (int, error) {
 	}
 }
 
-func (s *packetSubConn) ReadPacket() (*[]byte, error) {
+func (s *packetSubConn) ReadPacket() ([]byte, *[]byte, error) {
 	if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
-		return nil, io.ErrClosedPipe
+		return nil, nil, io.ErrClosedPipe
 	}
 
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 
 	for {
-		_, head, ok := s.queue.Pop()
+		buf, head, ok := s.queue.Pop()
 		if ok && head != nil {
-			return head, nil
+			return buf, head, nil
 		}
 
 		if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
-			return nil, io.ErrClosedPipe
+			return nil, nil, io.ErrClosedPipe
 		}
 
 		s.waitState.Store(stateWaiting)
-		_, head, ok = s.queue.Pop()
+		buf, head, ok = s.queue.Pop()
 		if ok && head != nil {
 			s.waitState.Store(stateIdle)
 			select {
 			case <-s.notify:
 			default:
 			}
-			return head, nil
+			return buf, head, nil
 		}
 		if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
 			s.waitState.Store(stateIdle)
-			return nil, io.ErrClosedPipe
+			return nil, nil, io.ErrClosedPipe
 		}
 
 		select {
 		case <-s.die:
 			s.waitState.Store(stateIdle)
-			return nil, io.ErrClosedPipe
+			return nil, nil, io.ErrClosedPipe
 		case <-s.notify:
 			s.waitState.Store(stateIdle)
 		}
 	}
+}
+
+func (s *packetSubConn) canBatchWrite() bool {
+	return s.udpBatch != nil || s.rawIP != nil || s.peerBatch != nil
+}
+
+func (s *packetSubConn) WritePackets(pkts [][]byte) error {
+	if s.closed.Load() || (s.ln != nil && s.ln.closed.Load()) {
+		return io.ErrClosedPipe
+	}
+	if s.ln == nil || s.ln.pconn == nil {
+		return nil
+	}
+	var err error
+	if s.udpBatch != nil {
+		err = s.udpBatch.WritePackets(pkts)
+	} else if s.rawIP != nil {
+		err = s.rawIP.WritePackets(pkts)
+	} else if s.peerBatch != nil {
+		err = s.peerBatch.WritePackets(pkts)
+	} else {
+		for _, p := range pkts {
+			if _, werr := s.Write(p); werr != nil {
+				return werr
+			}
+		}
+		return nil
+	}
+	if err != nil && isTransientDatagramErr(err) {
+		return nil
+	}
+	return err
 }
 
 func (s *packetSubConn) Write(b []byte) (int, error) {
@@ -742,6 +1079,10 @@ func (s *packetSubConn) Write(b []byte) (int, error) {
 	var err error
 	if s.ln.udpConn != nil && s.udpAddrPort.IsValid() {
 		n, err = s.ln.udpConn.WriteToUDPAddrPort(b, s.udpAddrPort)
+	} else if s.rawIP != nil {
+		n, err = s.rawIP.write(b)
+	} else if s.peerWriter != nil {
+		n, err = s.peerWriter.Write(b)
 	} else {
 		n, err = s.ln.pconn.WriteTo(b, s.remoteAddr)
 	}

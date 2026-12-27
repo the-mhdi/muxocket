@@ -753,3 +753,207 @@ func BenchmarkLatency_RawIP_PingPong(b *testing.B) {
 		}
 	}
 }
+
+// ============================================================================
+// 5. UNPRIVILEGED REGRESSION TESTS (ZERO-MEMMOVE RAW IPv4 FAST PATH & IPv6 SAFETY)
+// ============================================================================
+
+func TestRawIPv4_ParseHeader(t *testing.T) {
+	// Valid 20-byte IPv4 header
+	pkt20 := make([]byte, 32)
+	pkt20[0] = 0x45 // version=4, ihl=5 (20B)
+	if ihl, ok := parseRawIPv4Header(pkt20); !ok || ihl != 20 {
+		t.Fatalf("expected (20, true), got (%d, %v)", ihl, ok)
+	}
+
+	// Valid 24-byte IPv4 header with options
+	pkt24 := make([]byte, 32)
+	pkt24[0] = 0x46 // version=4, ihl=6 (24B)
+	if ihl, ok := parseRawIPv4Header(pkt24); !ok || ihl != 24 {
+		t.Fatalf("expected (24, true), got (%d, %v)", ihl, ok)
+	}
+
+	// Valid 60-byte max IPv4 header
+	pkt60 := make([]byte, 64)
+	pkt60[0] = 0x4F // version=4, ihl=15 (60B)
+	if ihl, ok := parseRawIPv4Header(pkt60); !ok || ihl != 60 {
+		t.Fatalf("expected (60, true), got (%d, %v)", ihl, ok)
+	}
+
+	// Truncated (< 20B)
+	if ihl, ok := parseRawIPv4Header(pkt20[:19]); ok || ihl != 0 {
+		t.Fatalf("truncated packet should fail, got (%d, %v)", ihl, ok)
+	}
+
+	// Non-IPv4 version (IPv6)
+	pktV6 := make([]byte, 40)
+	pktV6[0] = 0x60
+	if ihl, ok := parseRawIPv4Header(pktV6); ok || ihl != 0 {
+		t.Fatalf("IPv6 packet should fail, got (%d, %v)", ihl, ok)
+	}
+
+	// Invalid IHL < 5
+	pktBadIHL := make([]byte, 32)
+	pktBadIHL[0] = 0x44
+	if ihl, ok := parseRawIPv4Header(pktBadIHL); ok || ihl != 0 {
+		t.Fatalf("IHL<5 should fail, got (%d, %v)", ihl, ok)
+	}
+
+	// IHL exceeds packet length
+	pktOver := make([]byte, 24)
+	pktOver[0] = 0x4F
+	if ihl, ok := parseRawIPv4Header(pktOver); ok || ihl != 0 {
+		t.Fatalf("IHL>len should fail, got (%d, %v)", ihl, ok)
+	}
+}
+
+func TestRawIPv4_ZeroMemmove_PacketSubConn(t *testing.T) {
+	sub := newPacketSubConn(&Listener{mtu: 1400}, &net.IPAddr{IP: net.IPv4(127, 0, 0, 42)})
+	defer sub.Close()
+
+	payload := []byte("zero-memmove-raw-ipv4-payload-data")
+
+	// Path 1: ReadPacket returns offset slice + unshifted power-of-2 allocator head.
+	pBuf := defaultAllocator.Get(1464)
+	*pBuf = (*pBuf)[:1464]
+	(*pBuf)[0] = 0x45
+	copy((*pBuf)[12:16], net.IPv4(127, 0, 0, 42).To4())
+	copy((*pBuf)[20:], payload)
+	ihl, ok := parseRawIPv4Header((*pBuf)[:20+len(payload)])
+	if !ok || ihl != 20 {
+		t.Fatalf("parseRawIPv4Header failed: ihl=%d ok=%v", ihl, ok)
+	}
+	if err := sub.feedPayload((*pBuf)[ihl:ihl+len(payload)], pBuf); err != nil {
+		t.Fatalf("feedPayload failed: %v", err)
+	}
+
+	gotData, gotHead, err := sub.ReadPacket()
+	if err != nil {
+		t.Fatalf("ReadPacket failed: %v", err)
+	}
+	if !bytes.Equal(gotData, payload) {
+		t.Fatalf("payload mismatch: got %q, want %q", gotData, payload)
+	}
+	if gotHead != pBuf {
+		t.Fatalf("expected original slab pointer %p, got %p", pBuf, gotHead)
+	}
+	if &gotData[0] != &(*gotHead)[20] {
+		t.Fatalf("expected zero-memmove slice at offset 20, got ptr %p vs %p", &gotData[0], &(*gotHead)[20])
+	}
+	if err := defaultAllocator.Put(gotHead); err != nil {
+		t.Fatalf("allocator.Put rejected unshifted slab (cap=%d): %v", cap(*gotHead), err)
+	}
+
+	// Path 2: stream Read() also skips IPv4 header and recycles unshifted slab cleanly.
+	pBuf2 := defaultAllocator.Get(1464)
+	*pBuf2 = (*pBuf2)[:1464]
+	(*pBuf2)[0] = 0x46 // 24-byte IPv4 header with options
+	copy((*pBuf2)[24:], payload)
+	if err := sub.feedPayload((*pBuf2)[24:24+len(payload)], pBuf2); err != nil {
+		t.Fatalf("feedPayload 2 failed: %v", err)
+	}
+	out := make([]byte, len(payload))
+	if _, err := io.ReadFull(sub, out); err != nil {
+		t.Fatalf("ReadFull failed: %v", err)
+	}
+	if !bytes.Equal(out, payload) {
+		t.Fatalf("stream Read mismatch: got %q, want %q", out, payload)
+	}
+}
+
+type mockRawIPConn struct {
+	localAddr net.Addr
+	packets   [][]byte
+	idx       int
+}
+
+func (m *mockRawIPConn) Read(b []byte) (int, error) {
+	if m.idx >= len(m.packets) {
+		return 0, io.EOF
+	}
+	n := copy(b, m.packets[m.idx])
+	m.idx++
+	return n, nil
+}
+func (m *mockRawIPConn) Write(b []byte) (int, error)        { return len(b), nil }
+func (m *mockRawIPConn) Close() error                       { return nil }
+func (m *mockRawIPConn) LocalAddr() net.Addr                { return m.localAddr }
+func (m *mockRawIPConn) RemoteAddr() net.Addr               { return m.localAddr }
+func (m *mockRawIPConn) SetDeadline(_ time.Time) error      { return nil }
+func (m *mockRawIPConn) SetReadDeadline(_ time.Time) error  { return nil }
+func (m *mockRawIPConn) SetWriteDeadline(_ time.Time) error { return nil }
+
+func TestRawIPv4_DatagramConn_ReadPacket_ZeroMemmove_And_IPv6Safety(t *testing.T) {
+	payload1 := []byte("client-ipv4-20b-header-payload")
+	pkt1 := make([]byte, 20+len(payload1))
+	pkt1[0] = 0x45
+	copy(pkt1[20:], payload1)
+
+	payload2 := []byte("client-ipv4-24b-options-payload")
+	pkt2 := make([]byte, 24+len(payload2))
+	pkt2[0] = 0x46
+	copy(pkt2[24:], payload2)
+
+	v4Conn := &mockRawIPConn{
+		localAddr: &net.IPAddr{IP: net.IPv4(127, 0, 0, 2)},
+		packets:   [][]byte{pkt1, pkt2},
+	}
+	dcV4, ok := wrapTransport(v4Conn).(*datagramConn)
+	if !ok {
+		t.Fatal("expected *datagramConn for IPv4 mock conn")
+	}
+	if !dcV4.isRawIP {
+		t.Fatal("expected isRawIP=true for IPv4 mock conn")
+	}
+
+	d1, h1, err := dcV4.ReadPacket()
+	if err != nil {
+		t.Fatalf("ReadPacket 1 failed: %v", err)
+	}
+	if !bytes.Equal(d1, payload1) || &d1[0] != &(*h1)[20] {
+		t.Fatalf("expected zero-memmove slice at offset 20 for pkt1")
+	}
+	if err := defaultAllocator.Put(h1); err != nil {
+		t.Fatalf("Put(h1) failed: %v", err)
+	}
+
+	d2, h2, err := dcV4.ReadPacket()
+	if err != nil {
+		t.Fatalf("ReadPacket 2 failed: %v", err)
+	}
+	if !bytes.Equal(d2, payload2) || &d2[0] != &(*h2)[24] {
+		t.Fatalf("expected zero-memmove slice at offset 24 for pkt2")
+	}
+	if err := defaultAllocator.Put(h2); err != nil {
+		t.Fatalf("Put(h2) failed: %v", err)
+	}
+
+	// Regression: Raw IPv6 sockets never prepend an IP header. A v3 Short-Header packet
+	// whose protected first byte is 0x45 (version=4, ihl=5) MUST NOT be stripped on IPv6.
+	shortHdrPkt := make([]byte, 40)
+	shortHdrPkt[0] = 0x45
+	for i := 1; i < len(shortHdrPkt); i++ {
+		shortHdrPkt[i] = byte(i)
+	}
+	v6Conn := &mockRawIPConn{
+		localAddr: &net.IPAddr{IP: net.IPv6loopback},
+		packets:   [][]byte{shortHdrPkt},
+	}
+	dcV6, ok := wrapTransport(v6Conn).(*datagramConn)
+	if !ok {
+		t.Fatal("expected *datagramConn for IPv6 mock conn")
+	}
+	if dcV6.isRawIP {
+		t.Fatal("expected isRawIP=false for IPv6 raw socket (kernel does not prepend IPv4 header)")
+	}
+	dV6, hV6, err := dcV6.ReadPacket()
+	if err != nil {
+		t.Fatalf("ReadPacket IPv6 failed: %v", err)
+	}
+	if !bytes.Equal(dV6, shortHdrPkt) {
+		t.Fatalf("IPv6 short-header packet was corrupted/stripped: got len=%d first=0x%02x", len(dV6), dV6[0])
+	}
+	if err := defaultAllocator.Put(hV6); err != nil {
+		t.Fatalf("Put(hV6) failed: %v", err)
+	}
+}

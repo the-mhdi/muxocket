@@ -93,6 +93,7 @@ type writeScheduler struct {
 	die       chan struct{}
 	exited    chan struct{}
 	pktBuf    *[]byte
+	batchPkts [MaxBatchFramesInWriter][]byte
 	txPN      atomic.Uint64
 	closed    atomic.Bool
 }
@@ -326,6 +327,14 @@ func (ws *writeScheduler) flushPackets(writer io.Writer, frames []writeFrame, af
 		tagLen = AEADTagSize
 	}
 
+	if isDatagram && len(frames) > 1 {
+		if bw, ok := writer.(BatchPacketWriter); ok {
+			if cb, hasCheck := writer.(interface{ canBatchWrite() bool }); !hasCheck || cb.canBatchWrite() {
+				return ws.flushPacketsBatched(writer, bw, maxPkt, frames, af, now, crypto, lr, tagLen)
+			}
+		}
+	}
+
 	idx := 0
 	for idx < len(frames) {
 		pn := ws.txPN.Add(1) - 1
@@ -471,6 +480,174 @@ func (ws *writeScheduler) flushPackets(writer io.Writer, frames []writeFrame, af
 		ws.session.onPacketTransmitted()
 
 		idx = endIdx
+	}
+	return nil
+}
+
+// flushPacketsBatched packs a burst of datagrams contiguously into *ws.pktBuf
+// so BatchPacketWriter implementations can transmit them in a single syscall
+// (zero-copy Linux UDP GSO UDP_SEGMENT or sendmmsg).
+func (ws *writeScheduler) flushPacketsBatched(
+	writer io.Writer,
+	bw BatchPacketWriter,
+	maxPkt int,
+	frames []writeFrame,
+	af *ackFrame,
+	now time.Time,
+	crypto *packetCrypto,
+	lr *lossRecovery,
+	tagLen int,
+) error {
+	estTotal := len(frames) * (maxPkt + 32)
+	if estTotal > MaxAllocSize {
+		estTotal = MaxAllocSize
+	}
+	ws.ensurePktBuf(estTotal)
+	bufCap := cap(*ws.pktBuf)
+
+	pos := 0
+	pktCount := 0
+	idx := 0
+
+	for idx < len(frames) {
+		pn := ws.txPN.Add(1) - 1
+		if pn >= maxVarint8 {
+			return ErrSessionClosed
+		}
+		var largestAcked uint64
+		var hasAcked bool
+		if lr != nil {
+			largestAcked, hasAcked = lr.largestAckedInfo()
+		}
+		pnLen := packetNumberLen(pn, largestAcked, hasAcked)
+
+		hdrLen := ShortHeaderBaseLen + pnLen
+		availPayload := maxPkt - hdrLen - tagLen
+		if availPayload < 64 {
+			availPayload = 64
+		}
+
+		endIdx := idx
+		estPayload := 0
+		for endIdx < len(frames) {
+			f := &frames[endIdx]
+			sz := encodedWriteFrameSize(f, af, false)
+			if endIdx > idx && estPayload+sz > availPayload {
+				break
+			}
+			estPayload += sz
+			endIdx++
+		}
+
+		lastFrame := &frames[endIdx-1]
+		omitLastLen := false
+		if lastFrame.flag == FLG_DATA || lastFrame.flag == FLG_FIN {
+			lastSzOmit := encodedWriteFrameSize(lastFrame, af, true)
+			lastSzFull := encodedWriteFrameSize(lastFrame, af, false)
+			estWithOmit := estPayload - lastSzFull + lastSzOmit
+			if crypto == nil || pnLen+estWithOmit >= hpSampleOffset {
+				omitLastLen = true
+				estPayload = estWithOmit
+			}
+		}
+
+		need := hdrLen + estPayload + hpSampleOffset + tagLen
+		if pktCount > 0 && (pktCount >= len(ws.batchPkts) || pos+need > bufCap) {
+			var err error
+			if pktCount == 1 {
+				_, err = writer.Write(ws.batchPkts[0])
+			} else {
+				err = bw.WritePackets(ws.batchPkts[:pktCount])
+			}
+			if err != nil {
+				return err
+			}
+			pos = 0
+			pktCount = 0
+		}
+		if pos == 0 && need > bufCap {
+			ws.ensurePktBuf(need)
+			bufCap = cap(*ws.pktBuf)
+		}
+
+		raw := (*ws.pktBuf)[:pos+hdrLen]
+		ackEliciting := false
+		for i := idx; i < endIdx; i++ {
+			f := &frames[i]
+			if f.flag != FLG_ACK && f.flag != FLG_PONG && f.flag != FLG_NOOP {
+				ackEliciting = true
+			}
+			raw = appendWriteFrame(raw, f, af, i == endIdx-1 && omitLastLen)
+		}
+
+		plainLen := len(raw) - (pos + hdrLen)
+		if plainLen == 0 {
+			idx = endIdx
+			continue
+		}
+
+		if crypto != nil && pnLen+plainLen < hpSampleOffset {
+			pad := hpSampleOffset - (pnLen + plainLen)
+			for p := 0; p < pad; p++ {
+				raw = append(raw, frameTypePadding)
+			}
+			plainLen += pad
+		}
+
+		pktBuf := (*ws.pktBuf)[pos : pos+hdrLen+plainLen+tagLen]
+		pktBuf[0] = shortFlagBase | uint8(pnLen-1)
+		sid := ws.session.txSessionID.Load()
+		binary.BigEndian.PutUint64(pktBuf[1:9], sid)
+		putPacketNumber(pktBuf[ShortHeaderBaseLen:], pn, pnLen)
+
+		var wire []byte
+		if crypto != nil {
+			wire = crypto.sealAndProtect(pktBuf, ShortHeaderBaseLen, pnLen, plainLen, pn)
+		} else {
+			wire = pktBuf[:hdrLen+plainLen]
+		}
+
+		if lr != nil {
+			sp := acquireSentPacket(pn, now, len(wire), ackEliciting, ackEliciting)
+			if ackEliciting {
+				for i := idx; i < endIdx; i++ {
+					f := &frames[i]
+					switch f.flag {
+					case FLG_DATA:
+						if uf, ok := f.meta.(*unackedFrame); ok && uf != nil && f.ch != nil {
+							uf.retain()
+							sp.addFrame(sentFrameRef{kind: sentFrameData, ch: f.ch, uf: uf})
+						}
+					case FLG_FIN:
+						if uf, ok := f.meta.(*unackedFrame); ok && uf != nil && f.ch != nil {
+							uf.retain()
+							sp.addFrame(sentFrameRef{kind: sentFrameFin, ch: f.ch, uf: uf})
+						}
+					case FLG_RST:
+						sp.addFrame(sentFrameRef{kind: sentFrameRst, chID: f.chID, retxCount: f.retxCount})
+					case FLG_NEW_SID:
+						sp.addFrame(sentFrameRef{kind: sentFrameNewSID, seq: f.seq, sid: f.sid, retirePrior: f.retirePrior, retxCount: f.retxCount})
+					case FLG_RETIRE_SID:
+						sp.addFrame(sentFrameRef{kind: sentFrameRetireSID, seq: f.seq, retxCount: f.retxCount})
+					}
+				}
+			}
+			lr.onPacketSent(sp)
+		}
+
+		ws.session.onPacketTransmitted()
+		ws.batchPkts[pktCount] = wire
+		pktCount++
+		pos += len(wire)
+		idx = endIdx
+	}
+
+	if pktCount == 1 {
+		_, err := writer.Write(ws.batchPkts[0])
+		return err
+	}
+	if pktCount > 1 {
+		return bw.WritePackets(ws.batchPkts[:pktCount])
 	}
 	return nil
 }
@@ -710,6 +887,7 @@ func (ws *writeScheduler) alterConnIfSame(w io.Writer) {
 }
 
 func (ws *writeScheduler) drainAndCleanup() {
+	clear(ws.batchPkts[:])
 	if ws.pktBuf != nil {
 		_ = defaultAllocator.Put(ws.pktBuf)
 		ws.pktBuf = nil

@@ -944,7 +944,7 @@ func (c *Channel) peerGone() {
 }
 
 func (c *Channel) readAborted() bool {
-	return c.closed.Load() || (c.session.isClosed() && !c.drainable.Load())
+	return c.closed.Load() || (c.session.isClosed() && !c.drainable.Load() && !c.session.goAwayRecv.Load())
 }
 
 func (c *Channel) Done() <-chan struct{} { return c.done }

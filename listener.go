@@ -66,9 +66,17 @@ type peerConnShard struct {
 // Listener implements net.Listener-like session acceptance for both stream (TCP/Unix)
 // and packet (UDP/Raw IP/Ethernet/etc.) transports.
 type Listener struct {
-	ln      net.Listener
-	pconn   net.PacketConn // Set if created via ListenPacket
-	udpConn *net.UDPConn   // Cached for 0-alloc ReadFromUDPAddrPort
+	ln           net.Listener
+	pconn        net.PacketConn       // Set if created via ListenPacket
+	udpConn      *net.UDPConn         // Cached for 0-alloc ReadFromUDPAddrPort
+	udpGRO       *udpGRORx            // Optional Linux UDP_GRO coalesced RX
+	ipConn       *net.IPConn          // Cached for 0-alloc Raw IP TX/RX
+	fastIPv4Read bool                 // True on Linux AF_INET *net.IPConn (0-alloc Read + zero-memmove IPv4 slice)
+	rawReader    RawPacketReader      // Optional 0-alloc, zero-memmove L2/custom PacketConn reader
+	batchReader  BatchPacketReader    // Optional 0-alloc batch RX (recvmmsg for Raw IPv4 / AF_PACKET / custom L2)
+	srcResolver  PacketSourceResolver // Paired lazy peer address extractor (handshake/resumption only)
+	peerWriters  PeerWriterFactory    // Optional per-peer pre-bound 0-alloc TX writer factory
+	headroom     int                  // Extra RX buffer headroom beyond MTU for L2/L3 headers
 
 	sessionConfig *Config
 	serverPrivKey ed25519.PrivateKey // optional static identity key (immutable after Listen)

@@ -58,7 +58,7 @@ const (
 	maxCtrlFallbackGoroutines          = 16
 )
 
-const MaxBatchFramesInWriter int = 24
+const MaxBatchFramesInWriter int = 48
 
 type sessionIDEntry struct {
 	seq uint64
@@ -137,7 +137,7 @@ type PacketFrame struct {
 }
 
 type packetReader interface {
-	ReadPacket() (pBuf *[]byte, err error)
+	ReadPacket() (data []byte, pBuf *[]byte, err error)
 }
 
 type Config struct {
@@ -170,7 +170,7 @@ type Config struct {
 
 	// Cryptography (Protocol v3 AEAD + Header Protection)
 	CipherSuite   CipherSuite
-	PrivateKey    ed25519.PrivateKey             // Optional static server identity key for Listen/ListenPacket (enables client VerifyPeerKey pinning)
+	PrivateKey    ed25519.PrivateKey            // Optional static server identity key for Listen/ListenPacket (enables client VerifyPeerKey pinning)
 	VerifyPeerKey func(ed25519.PublicKey) error // Optional peer Ed25519 key verifier
 
 	// Stateless DoS & Session-Table Exhaustion Protection (Listen / ListenPacket)
@@ -823,15 +823,22 @@ func (s *Session) writeDataFrameNonBlocking(f writeFrame) bool {
 }
 
 func (s *Session) sendSessionAck() {
-	s.ackTracker.mu.Lock()
-	if s.ackTracker.closed {
+	if s.ackTracker.ackTimerArmed.Load() {
+		s.ackTracker.mu.Lock()
+		if s.ackTracker.closed {
+			s.ackTracker.mu.Unlock()
+			return
+		}
+		if s.ackTracker.ackTimerArmed.Swap(false) {
+			if t := s.ackTracker.ackTimer.Load(); t != nil {
+				t.Stop()
+			}
+		}
 		s.ackTracker.mu.Unlock()
+	}
+	if s.isClosed() {
 		return
 	}
-	if t := s.ackTracker.ackTimer.Load(); t != nil {
-		t.Stop()
-	}
-	s.ackTracker.mu.Unlock()
 
 	if !s.ackTracker.ackPending.CompareAndSwap(false, true) {
 		return
@@ -846,7 +853,7 @@ func (s *Session) sendSessionAck() {
 }
 
 func (s *Session) scheduleDelayedSessionAck() {
-	if s.ackTracker.ackPending.Load() || s.isClosed() {
+	if s.ackTracker.ackPending.Load() || s.ackTracker.ackTimerArmed.Load() || s.isClosed() {
 		return
 	}
 	interval := s.config.AckInterval
@@ -859,17 +866,18 @@ func (s *Session) scheduleDelayedSessionAck() {
 	}
 
 	s.ackTracker.mu.Lock()
-	if s.ackTracker.closed || s.isClosed() {
+	if s.ackTracker.closed || s.isClosed() || s.ackTracker.ackTimerArmed.Load() {
 		s.ackTracker.mu.Unlock()
 		return
 	}
+	s.ackTracker.ackTimerArmed.Store(true)
 	if t := s.ackTracker.ackTimer.Load(); t != nil {
 		t.Reset(interval)
 		s.ackTracker.mu.Unlock()
 		return
 	}
 	t := time.AfterFunc(interval, func() {
-		if !s.isClosed() {
+		if s.ackTracker.onDelayedAckTimeout() && !s.isClosed() {
 			s.sendSessionAck()
 		}
 	})
@@ -1284,18 +1292,20 @@ func (s *Session) streamReadLoop(c io.ReadWriteCloser) {
 }
 
 func (s *Session) datagramReadLoop(c io.ReadWriteCloser, pr packetReader) {
+	if rc, ok := pr.(interface{ releaseRxCache() }); ok {
+		defer rc.releaseRxCache()
+	}
 	for {
 		if s.isClosed() {
 			return
 		}
 
-		pBuf, err := pr.ReadPacket()
+		data, pBuf, err := pr.ReadPacket()
 		if err != nil {
 			s.handleDisconnect(c)
 			return
 		}
 
-		data := *pBuf
 		offsetInPacket := 0
 
 		for offsetInPacket+ShortHeaderBaseLen <= len(data) {
@@ -1585,8 +1595,6 @@ func (s *Session) Close() error {
 		s.closeHooks = nil
 		s.hooksMu.Unlock()
 
-		close(s.die)
-
 		s.channelsMu.Lock()
 		activeChannels := make([]*Channel, 0, len(s.channels))
 		for _, ch := range s.channels {
@@ -1603,6 +1611,10 @@ func (s *Session) Close() error {
 				ch.localClose()
 			}
 		}
+
+		// Close s.die AFTER channels are transitioned (e.g., drainable=true on GOAWAY)
+		// so callers woken by <-s.Done() immediately see final channel state.
+		close(s.die)
 
 		// Close writer and wait for final flush (GOAWAY) BEFORE closing recovery/ackTracker.
 		s.writer.Close()
