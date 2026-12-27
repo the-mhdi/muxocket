@@ -118,6 +118,7 @@ type ackTracker struct {
 	ranges            [maxAckRanges]ackRange // descending by high: ranges[0].high == largest
 	rangeCount        int
 	largestTime       time.Time
+	firstUnackedTime  time.Time
 	ackElicitingSince int
 	ackRatio          int
 	inOrderPackets    int
@@ -164,6 +165,9 @@ func (at *ackTracker) record(pn uint64, now time.Time, ackEliciting bool) (immed
 		// Any loss/reordering immediately drops back to rapid ACKs for fast recovery.
 		at.inOrderPackets = 0
 		if ackEliciting {
+			if at.ackElicitingSince == 0 {
+				at.firstUnackedTime = now
+			}
 			at.ackElicitingSince++
 			return true
 		}
@@ -172,6 +176,9 @@ func (at *ackTracker) record(pn uint64, now time.Time, ackEliciting bool) (immed
 
 	if !ackEliciting {
 		return false
+	}
+	if at.ackElicitingSince == 0 {
+		at.firstUnackedTime = now
 	}
 	at.ackElicitingSince++
 	if at.inOrderPackets < ackDecimationStart {
@@ -245,6 +252,7 @@ func (at *ackTracker) buildAckFrame(now time.Time, out *ackFrame) bool {
 	out.rangeCount = at.rangeCount
 	copy(out.ranges[:at.rangeCount], at.ranges[:at.rangeCount])
 	at.ackElicitingSince = 0
+	at.firstUnackedTime = time.Time{}
 	at.mu.Unlock()
 	return true
 }

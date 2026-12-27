@@ -16,7 +16,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -52,26 +51,27 @@ func buildEthBPFFilter(dstMAC [6]byte, etherType uint16) [8]unix.SockFilter {
 	}
 }
 
-// rawEthPeerWriter is a pre-bound, zero-allocation L2 Ethernet frame writer for a
-// single destination MAC over an AF_PACKET SOCK_RAW socket.
-// Implements both io.Writer (single frame) and BatchPacketWriter (SYS_SENDMMSG).
+// ethZeroPad supplies zero-fill bytes for IEEE 802.3 minimum 60-byte frames in
+// scatter-gather sendmmsg without copying payload bytes.
+var ethZeroPad [ethMinWireFrame]byte
+
+// rawEthPeerWriter is a pre-bound, zero-allocation, zero-copy L2 Ethernet frame
+// writer for a single destination MAC over a bound AF_PACKET SOCK_RAW socket.
+// Implements both io.Writer (single frame) and BatchPacketWriter (scatter-gather SYS_SENDMMSG).
 type rawEthPeerWriter struct {
 	sock    *rawEthSocket
-	sa      unix.SockaddrLinklayer
-	saIface unix.Sockaddr
-	saRaw   unix.RawSockaddrLinklayer
 	writeFn func(uintptr) bool
 	batchFn func(uintptr) bool
 
 	mu    sync.Mutex
-	txBuf []byte // pre-initialized [0:14] = DstMAC | SrcMAC | EtherType
+	txBuf []byte // single-frame buffer with pre-initialized [0:14] = DstMAC | SrcMAC | EtherType
 	frame []byte
 	err   error
 
-	// Batched SYS_SENDMMSG state (0 allocs/op, up to maxTxBatchSize frames/syscall)
-	stride   int
-	batchBuf []byte
-	iovs     [maxTxBatchSize]unix.Iovec
+	// Zero-copy scatter-gather SYS_SENDMMSG state (0 allocs/op, 0 payload copies,
+	// up to maxTxBatchSize frames/syscall; uses bound AF_PACKET packet_cached_dev_get fast path).
+	hdrs     [maxTxBatchSize][ethHeaderLen + ethLenFieldSize]byte
+	iovs     [maxTxBatchSize * 3]unix.Iovec
 	msgs     [maxTxBatchSize]mmsghdr
 	curMsgs  []mmsghdr
 	sent     int
@@ -88,53 +88,22 @@ func newRawEthPeerWriter(sock *rawEthSocket, dstMAC [6]byte) *rawEthPeerWriter {
 	copy(txBuf[6:12], sock.mac[:])
 	binary.BigEndian.PutUint16(txBuf[12:14], ethEtherTypeMuxocket)
 
-	stride := (ethHeaderLen + ethLenFieldSize + sock.mtu + 7) &^ 7
-	if stride < ethMinWireFrame {
-		stride = ethMinWireFrame
-	}
-	batchBuf := make([]byte, maxTxBatchSize*stride)
-	for i := 0; i < maxTxBatchSize; i++ {
-		slot := batchBuf[i*stride : (i+1)*stride]
-		copy(slot[0:6], dstMAC[:])
-		copy(slot[6:12], sock.mac[:])
-		binary.BigEndian.PutUint16(slot[12:14], ethEtherTypeMuxocket)
-	}
-
-	protoBE := htons16(ethEtherTypeMuxocket)
 	pw := &rawEthPeerWriter{
-		sock: sock,
-		sa: unix.SockaddrLinklayer{
-			Protocol: protoBE,
-			Ifindex:  sock.ifIndex,
-			Halen:    6,
-		},
-		saRaw: unix.RawSockaddrLinklayer{
-			Family:   unix.AF_PACKET,
-			Protocol: protoBE,
-			Ifindex:  int32(sock.ifIndex),
-			Halen:    6,
-		},
-		txBuf:    txBuf,
-		stride:   stride,
-		batchBuf: batchBuf,
+		sock:  sock,
+		txBuf: txBuf,
 	}
-	copy(pw.sa.Addr[:6], dstMAC[:])
-	copy(pw.saRaw.Addr[:6], dstMAC[:])
-	pw.saIface = &pw.sa
-	if sock.ifIndex > 0 {
-		namePtr := (*byte)(unsafe.Pointer(&pw.saRaw))
-		for i := range pw.msgs {
-			pw.msgs[i].hdr.Name = namePtr
-			pw.msgs[i].hdr.Namelen = unix.SizeofSockaddrLinklayer
-			pw.msgs[i].hdr.Iov = &pw.iovs[i]
-			pw.msgs[i].hdr.SetIovlen(1)
-		}
-	} else {
-		// Connected socket (e.g., AF_UNIX SOCK_DGRAM test pair) uses Name=nil.
-		for i := range pw.msgs {
-			pw.msgs[i].hdr.Iov = &pw.iovs[i]
-			pw.msgs[i].hdr.SetIovlen(1)
-		}
+	for i := 0; i < maxTxBatchSize; i++ {
+		copy(pw.hdrs[i][0:6], dstMAC[:])
+		copy(pw.hdrs[i][6:12], sock.mac[:])
+		binary.BigEndian.PutUint16(pw.hdrs[i][12:14], ethEtherTypeMuxocket)
+
+		pw.iovs[i*3].Base = &pw.hdrs[i][0]
+		pw.iovs[i*3].SetLen(ethHeaderLen + ethLenFieldSize)
+		pw.iovs[i*3+2].Base = &ethZeroPad[0]
+
+		// Bound AF_PACKET SOCK_RAW socket uses msg_name == NULL to hit Linux kernel
+		// af_packet.c packet_cached_dev_get(po) fast path (skipping sockaddr_ll copy & ifindex lookup).
+		pw.msgs[i].hdr.Iov = &pw.iovs[i*3]
 	}
 	pw.writeFn = pw.doSend
 	pw.batchFn = pw.doSendBatch
@@ -143,7 +112,7 @@ func newRawEthPeerWriter(sock *rawEthSocket, dstMAC [6]byte) *rawEthPeerWriter {
 
 func (pw *rawEthPeerWriter) doSend(fd uintptr) bool {
 	for {
-		err := unix.Sendto(int(fd), pw.frame, 0, pw.saIface)
+		_, err := unix.Write(int(fd), pw.frame)
 		if err == unix.EINTR {
 			continue
 		}
@@ -189,22 +158,27 @@ func (pw *rawEthPeerWriter) WritePackets(pkts [][]byte) error {
 		for i := 0; i < batch; i++ {
 			b := pkts[i]
 			if len(b) > pw.sock.mtu {
+				for j := 0; j < i; j++ {
+					pw.iovs[j*3+1].Base = nil
+				}
 				return syscall.EMSGSIZE
 			}
-			slot := pw.batchBuf[i*pw.stride : (i+1)*pw.stride]
+			binary.BigEndian.PutUint16(pw.hdrs[i][14:16], uint16(len(b)))
+			base := i * 3
+			if len(b) > 0 {
+				pw.iovs[base+1].Base = &b[0]
+				pw.iovs[base+1].SetLen(len(b))
+			} else {
+				pw.iovs[base+1].Base = nil
+				pw.iovs[base+1].SetLen(0)
+			}
 			wireLen := ethHeaderLen + ethLenFieldSize + len(b)
-			padded := false
 			if wireLen < ethMinWireFrame {
-				wireLen = ethMinWireFrame
-				padded = true
+				pw.iovs[base+2].SetLen(ethMinWireFrame - wireLen)
+				pw.msgs[i].hdr.SetIovlen(3)
+			} else {
+				pw.msgs[i].hdr.SetIovlen(2)
 			}
-			binary.BigEndian.PutUint16(slot[14:16], uint16(len(b)))
-			copy(slot[16:16+len(b)], b)
-			if padded {
-				clear(slot[16+len(b) : wireLen])
-			}
-			pw.iovs[i].Base = &slot[0]
-			pw.iovs[i].SetLen(wireLen)
 			pw.msgs[i].len = 0
 		}
 
@@ -218,15 +192,24 @@ func (pw *rawEthPeerWriter) WritePackets(pkts [][]byte) error {
 			sendErr := pw.batchErr
 			pw.curMsgs = nil
 			if rcErr != nil {
+				for i := 0; i < batch; i++ {
+					pw.iovs[i*3+1].Base = nil
+				}
 				return rcErr
 			}
 			if sendErr != nil {
+				for i := 0; i < batch; i++ {
+					pw.iovs[i*3+1].Base = nil
+				}
 				return sendErr
 			}
 			if sent <= 0 {
 				break
 			}
 			rem = rem[sent:]
+		}
+		for i := 0; i < batch; i++ {
+			pw.iovs[i*3+1].Base = nil
 		}
 		pkts = pkts[batch:]
 	}
@@ -325,6 +308,8 @@ func openRawEthSocket(ifaceName string, mac net.HardwareAddr, mtu int) (*rawEthS
 	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 4*1024*1024)
 	// Suppress dev_queue_xmit TX-tap duplicates on loopback/veth/NICs (Linux 4.20+).
 	_ = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1)
+	// Bypass kernel qdisc lock/queuing layer on AF_PACKET TX (Linux 3.14+).
+	_ = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_QDISC_BYPASS, 1)
 
 	localMAC := macKey(mac)
 	// Attach classic BPF filter BEFORE bind so non-matching frames never enter the socket queue.
@@ -809,6 +794,9 @@ func BenchmarkRawEthernet_Throughput(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Reliability = true
 	cfg.KeepAlive = false
+	cfg.MaxWriteBufferSize = 64
+	cfg.InitialStreamWindow = 512 * 1024
+	cfg.InitialSessionWindow = 1024 * 1024
 
 	_, srv, cli, cleanup := createRawEthernetSessionPair(b, ethStandardMTU, cfg)
 	defer cleanup()
@@ -1011,7 +999,10 @@ func TestRawEth_BPFAndZeroAllocReadPacketRaw(t *testing.T) {
 
 	const burst = 8
 	pkts := make([][]byte, burst)
-	for i := 0; i < burst; i++ {
+	// Include short frames (< 44B payload) to exercise the 3-iovec zero-pad path
+	// alongside normal frames (2-iovec zero-copy scatter-gather path).
+	pkts[0] = []byte("short-l2-pad-test")
+	for i := 1; i < burst; i++ {
 		p := make([]byte, 128+i*10)
 		p[0] = byte(i + 1)
 		p[len(p)-1] = byte(0xA0 + i)

@@ -1,6 +1,7 @@
 package muxocket
 
 import (
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -55,29 +56,44 @@ type chunk struct {
 	next unsafe.Pointer // *chunk
 }
 
-var chunkPool = sync.Pool{
-	New: func() any {
-		return &chunk{
-			slots: make([]slot, MinChunkCap),
-			cap:   MinChunkCap,
+// Power-of-2 chunk pools covering MinChunkCap (8) through MaxRecycleSlots (1024):
+// idx 0=8, 1=16, 2=32, 3=64, 4=128, 5=256, 6=512, 7=1024.
+const chunkPoolCount = 8
+
+var chunkPools [chunkPoolCount]sync.Pool
+
+func init() {
+	for i := 0; i < chunkPoolCount; i++ {
+		sz := MinChunkCap << uint(i)
+		chunkPools[i].New = func() any {
+			return &chunk{
+				slots: make([]slot, sz),
+				cap:   uint64(sz),
+			}
 		}
-	},
+	}
+}
+
+func chunkPoolIdx(cap int) int {
+	// cap is a power of 2 in [MinChunkCap(8), MaxRecycleSlots(1024)].
+	// bits.Len32(8) == 4 -> idx 0; bits.Len32(1024) == 11 -> idx 7.
+	return bits.Len32(uint32(cap)) - 4
 }
 
 func newChunk(capacity int) *chunk {
-	if capacity <= MinChunkCap {
-		c := chunkPool.Get().(*chunk)
-		c.tail = 0
-		c.next = nil
-		return c
+	c := MinChunkCap
+	if capacity > MinChunkCap {
+		c = 1 << bits.Len32(uint32(capacity-1))
 	}
-	cap := 1
-	for cap < capacity {
-		cap <<= 1
+	if c <= MaxRecycleSlots {
+		ch := chunkPools[chunkPoolIdx(c)].Get().(*chunk)
+		ch.tail = 0
+		ch.next = nil
+		return ch
 	}
 	return &chunk{
-		slots: make([]slot, cap),
-		cap:   uint64(cap),
+		slots: make([]slot, c),
+		cap:   uint64(c),
 	}
 }
 
@@ -85,13 +101,11 @@ func recycleChunk(c *chunk) {
 	if c == nil {
 		return
 	}
-	if c.cap == MinChunkCap {
-		for i := range c.slots {
-			c.slots[i] = slot{}
-		}
+	if c.cap >= MinChunkCap && c.cap <= MaxRecycleSlots && (c.cap&(c.cap-1)) == 0 {
+		clear(c.slots)
 		c.tail = 0
 		c.next = nil
-		chunkPool.Put(c)
+		chunkPools[chunkPoolIdx(int(c.cap))].Put(c)
 	}
 }
 

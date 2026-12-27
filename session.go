@@ -823,19 +823,6 @@ func (s *Session) writeDataFrameNonBlocking(f writeFrame) bool {
 }
 
 func (s *Session) sendSessionAck() {
-	if s.ackTracker.ackTimerArmed.Load() {
-		s.ackTracker.mu.Lock()
-		if s.ackTracker.closed {
-			s.ackTracker.mu.Unlock()
-			return
-		}
-		if s.ackTracker.ackTimerArmed.Swap(false) {
-			if t := s.ackTracker.ackTimer.Load(); t != nil {
-				t.Stop()
-			}
-		}
-		s.ackTracker.mu.Unlock()
-	}
 	if s.isClosed() {
 		return
 	}
@@ -850,6 +837,38 @@ func (s *Session) sendSessionAck() {
 	if !s.writeControlFrameNonBlocking(frame) {
 		s.ackTracker.ackPending.Store(false)
 	}
+}
+
+func (s *Session) onDelayedAckTimer(interval time.Duration) {
+	now := time.Now()
+	s.ackTracker.mu.Lock()
+	if s.ackTracker.closed || s.isClosed() {
+		s.ackTracker.ackTimerArmed.Store(false)
+		s.ackTracker.mu.Unlock()
+		return
+	}
+	if s.ackTracker.ackElicitingSince == 0 {
+		// All packets were already ACKed by threshold during active streaming; stay idle.
+		s.ackTracker.ackTimerArmed.Store(false)
+		s.ackTracker.mu.Unlock()
+		return
+	}
+	if !s.ackTracker.firstUnackedTime.IsZero() {
+		if elapsed := now.Sub(s.ackTracker.firstUnackedTime); elapsed < interval {
+			// Timer was left over from an earlier burst; re-arm for the remaining delay
+			// without firing early or resetting steady-state ACK decimation.
+			if t := s.ackTracker.ackTimer.Load(); t != nil {
+				t.Reset(interval - elapsed)
+				s.ackTracker.mu.Unlock()
+				return
+			}
+		}
+	}
+	// Genuine delayed-ACK timeout: sender paused with < effRatio unacked packets.
+	s.ackTracker.ackTimerArmed.Store(false)
+	s.ackTracker.inOrderPackets = 0
+	s.ackTracker.mu.Unlock()
+	s.sendSessionAck()
 }
 
 func (s *Session) scheduleDelayedSessionAck() {
@@ -877,9 +896,7 @@ func (s *Session) scheduleDelayedSessionAck() {
 		return
 	}
 	t := time.AfterFunc(interval, func() {
-		if s.ackTracker.onDelayedAckTimeout() && !s.isClosed() {
-			s.sendSessionAck()
-		}
+		s.onDelayedAckTimer(interval)
 	})
 	s.ackTracker.ackTimer.Store(t)
 	s.ackTracker.mu.Unlock()
