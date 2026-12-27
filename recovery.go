@@ -7,11 +7,12 @@ import (
 )
 
 const (
-	kPacketThreshold  = 3
-	rttGranularity    = 1 * time.Millisecond
-	rttInitialDefault = 150 * time.Millisecond
-	maxAckDelayCap    = 25 * time.Millisecond
-	maxRetainedSent   = 1024
+	kPacketThreshold      = 3
+	rttGranularity        = 1 * time.Millisecond
+	rttInitialDefault     = 150 * time.Millisecond
+	maxAckDelayCap        = 25 * time.Millisecond
+	maxRetainedSent       = 1024
+	maxTrackedSentPackets = 16384
 )
 
 // ============================================================================
@@ -60,6 +61,9 @@ func (r *rttStats) update(latestRTT, ackDelay time.Duration) {
 	}
 	if latestRTT < r.minRTT {
 		r.minRTT = latestRTT
+	}
+	if ackDelay < 0 {
+		ackDelay = 0
 	}
 	if ackDelay > r.maxAckDelay {
 		ackDelay = r.maxAckDelay
@@ -586,6 +590,22 @@ func (lr *lossRecovery) onPacketSent(pkt *sentPacket) {
 	}
 
 	if pkt.ackEliciting {
+		if lr.unackedCount >= maxTrackedSentPackets || len(lr.sent)-lr.sentHead >= maxTrackedSentPackets {
+			lr.pruneControlOnlySentLocked(maxTrackedSentPackets / 4)
+			if lr.unackedCount >= maxTrackedSentPackets || len(lr.sent)-lr.sentHead >= maxTrackedSentPackets {
+				if pkt.inFlight {
+					lr.bytesInFlight -= pkt.size
+					if lr.bytesInFlight < 0 {
+						lr.bytesInFlight = 0
+					}
+				}
+				lr.mu.Unlock()
+				releaseSentPacketFrames(pkt)
+				pkt.clearFramesAndRecycle()
+				go lr.session.Close()
+				return
+			}
+		}
 		lr.lastAckElicitingSent = pkt.sentTime
 		lr.sent = append(lr.sent, pkt)
 		lr.unackedCount++
@@ -595,6 +615,48 @@ func (lr *lossRecovery) onPacketSent(pkt *sentPacket) {
 		pkt.clearFramesAndRecycle()
 	}
 	lr.mu.Unlock()
+}
+
+// pruneControlOnlySentLocked sheds up to limit oldest unacked control-only packets
+// (frameCount == 0, e.g. FLG_UPD/FLG_PING) and compacts lr.sent in-place while
+// preserving ascending PN order so an un-ACKing peer cannot grow lr.sent unboundedly.
+func (lr *lossRecovery) pruneControlOnlySentLocked(limit int) {
+	pruned := 0
+	for i := lr.sentHead; i < len(lr.sent) && pruned < limit; i++ {
+		p := lr.sent[i]
+		if p == nil || p.acked || p.lost || p.frameCount > 0 {
+			continue
+		}
+		p.lost = true
+		if lr.unackedCount > 0 {
+			lr.unackedCount--
+		}
+		if p.inFlight {
+			lr.bytesInFlight -= p.size
+			if lr.bytesInFlight < 0 {
+				lr.bytesInFlight = 0
+			}
+		}
+		pruned++
+	}
+	// Compact all nil/acked/lost entries out of lr.sent while keeping ascending PN order.
+	dst := 0
+	for i := lr.sentHead; i < len(lr.sent); i++ {
+		p := lr.sent[i]
+		if p == nil || p.acked || p.lost {
+			if p != nil {
+				p.clearFramesAndRecycle()
+			}
+			continue
+		}
+		lr.sent[dst] = p
+		dst++
+	}
+	for i := dst; i < len(lr.sent); i++ {
+		lr.sent[i] = nil
+	}
+	lr.sent = lr.sent[:dst]
+	lr.sentHead = 0
 }
 
 func releaseSentPacketFrames(p *sentPacket) {
@@ -744,7 +806,12 @@ func (lr *lossRecovery) onAckReceived(af *ackFrame, now time.Time, maxSentPN uin
 	var latestRTT time.Duration
 	if largestNewlyAckedFound && newlyAckedAckEliciting {
 		latestRTT = now.Sub(largestNewlyAckedSent)
-		ackDelay := time.Duration(af.ackDelayUs) * time.Microsecond
+		var ackDelay time.Duration
+		if maxUs := uint64(maxAckDelayCap / time.Microsecond); af.ackDelayUs >= maxUs {
+			ackDelay = maxAckDelayCap
+		} else {
+			ackDelay = time.Duration(af.ackDelayUs) * time.Microsecond
+		}
 		lr.rtt.update(latestRTT, ackDelay)
 		lr.srttNs.Store(int64(lr.rtt.smoothedRTT))
 	}

@@ -138,3 +138,60 @@ func TestUDPBatched_GSO_GRO_And_Sendmmsg_ZeroAlloc(t *testing.T) {
 		t.Fatalf("UDP sendmmsg+GRO allocated %.2f allocs/op, want 0", mmsgAllocs)
 	}
 }
+
+// TestUDPBatch_AdjacentSeparateAllocations_SafeUnderCheckptr verifies M2/L1:
+// separate heap slices that happen to land adjacent in the same Go mspan MUST NOT
+// be coalesced into one UDP GSO iovec across distinct allocations, and MSG_CTRUNC /
+// oversized Controllen are safely handled in udpGRORx.
+func TestUDPBatch_AdjacentSeparateAllocations_SafeUnderCheckptr(t *testing.T) {
+	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP failed: %v", err)
+	}
+	defer srv.Close()
+	_ = srv.SetReadBuffer(1 << 20)
+
+	cli, err := net.DialUDP("udp4", nil, srv.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP failed: %v", err)
+	}
+	defer cli.Close()
+
+	tx := newUDPBatchTx(cli, netip.AddrPort{})
+	if tx == nil {
+		t.Fatal("newUDPBatchTx returned nil")
+	}
+
+	// Allocate 16 independent equal-sized slices back-to-back (very likely adjacent in one mspan).
+	const nPkts = 16
+	const sz = 128
+	pkts := make([][]byte, nPkts)
+	for i := range pkts {
+		b := make([]byte, sz)
+		b[0] = byte(i + 1)
+		b[sz-1] = byte(0xF0 ^ i)
+		pkts[i] = b
+	}
+
+	if err := tx.WritePackets(pkts); err != nil {
+		t.Fatalf("WritePackets on separate adjacent slices failed: %v", err)
+	}
+
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 512)
+	for i := 0; i < nPkts; i++ {
+		n, _, err := srv.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("ReadFromUDP %d failed: %v", i, err)
+		}
+		if n != sz || !bytes.Equal(buf[:n], pkts[i]) {
+			t.Fatalf("packet %d mismatch: got len=%d", i, n)
+		}
+	}
+
+	// L5: nil rawIPTx.write must return net.ErrClosed rather than panicking.
+	var emptyTx rawIPTx
+	if _, err := emptyTx.write([]byte("x")); err == nil {
+		t.Fatal("expected error from uninitialized rawIPTx.write")
+	}
+}

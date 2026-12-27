@@ -301,14 +301,15 @@ func (tx *udpBatchTx) WritePackets(pkts [][]byte) error {
 			segSize := len(pkts[0])
 			total := segSize
 			k := 1
-			basePtr := unsafe.Pointer(&pkts[0][0])
+			baseCap := cap(pkts[0])
+			baseFull := pkts[0][:baseCap]
 
 			for k < len(pkts) && k < maxUDPGSOCount {
 				p := pkts[k]
-				if len(p) == 0 || len(p) > segSize || total+len(p) > maxUDPGSOBytes {
+				if len(p) == 0 || len(p) > segSize || total+len(p) > maxUDPGSOBytes || total+len(p) > baseCap {
 					break
 				}
-				if unsafe.Pointer(&p[0]) != unsafe.Add(basePtr, total) {
+				if &p[0] != &baseFull[total] {
 					break
 				}
 				total += len(p)
@@ -486,11 +487,17 @@ func (rx *udpGRORx) read() (data []byte, segSize int, src netip.AddrPort, err er
 	if rx.err != nil {
 		return nil, 0, netip.AddrPort{}, rx.err
 	}
-	if rx.n <= 0 || (rx.hdr.Flags&unix.MSG_TRUNC) != 0 {
+	if rx.n <= 0 || (rx.hdr.Flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC)) != 0 {
 		return nil, 0, netip.AddrPort{}, nil
 	}
 
-	gsoSize := parseUDPGROSize(rx.oob[:rx.hdr.Controllen])
+	cLen := int(rx.hdr.Controllen)
+	if cLen < 0 {
+		cLen = 0
+	} else if cLen > len(rx.oob) {
+		cLen = len(rx.oob)
+	}
+	gsoSize := parseUDPGROSize(rx.oob[:cLen])
 	if gsoSize <= 0 || gsoSize >= rx.n {
 		segSize = rx.n
 	} else {

@@ -3,6 +3,7 @@ package muxocket
 import (
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,9 +13,12 @@ var (
 	ErrChannelReset = errors.New("channel reset by peer")
 )
 
-const DefaultChannelCloseTimeout = 4 * time.Second
+const DefaultChannelCloseTimeout = 3 * time.Second
 
-const maxRetainedUnacked = 1024
+const (
+	maxRetainedUnacked       = 1024
+	maxReorderEntriesHardCap = 8192
+)
 
 const (
 	stateIdle    uint32 = 0
@@ -79,11 +83,18 @@ func (c *Channel) maxReorderBytes() uint64 {
 }
 
 func (c *Channel) maxReorderEntries() int {
-	m := int(c.maxReorderBytes()/uint64(c.session.config.MaxFrameDataSize)) * 4
-	if m < 256 {
-		m = 256
+	frameSz := uint64(c.session.config.MaxFrameDataSize)
+	if frameSz < 64 {
+		frameSz = 64
 	}
-	return m
+	m := (c.maxReorderBytes() / frameSz) * 4
+	if m < 256 {
+		return 256
+	}
+	if m > maxReorderEntriesHardCap {
+		return maxReorderEntriesHardCap
+	}
+	return int(m)
 }
 
 func (c *Channel) maxRecvBytes() int64 {
@@ -691,6 +702,12 @@ func (c *Channel) feedReliablePayload(offset uint64, payload []byte, head *[]byt
 		}
 		c.creditSession(length)
 
+	case c.hasFin && offset+uint64(length) > c.finOffset:
+		if head != nil {
+			_ = defaultAllocator.Put(head)
+		}
+		accepted = false
+
 	case offset+uint64(length) <= c.readOffset:
 		if head != nil {
 			_ = defaultAllocator.Put(head)
@@ -1000,23 +1017,31 @@ func (c *Channel) tryDrainRing() {
 
 func (c *Channel) drainRing() {
 	c.drainOnce.Do(func() {
-		var discardedBytes int32
+		var discardedBytes int64
 		for {
 			buf, head, ok := c.ring.Pop()
 			if !ok {
 				break
 			}
-			discardedBytes += int32(len(buf))
+			discardedBytes += int64(len(buf))
 			if head != nil {
 				defaultAllocator.Put(head)
 			}
 		}
 
 		if discardedBytes > 0 {
-			c.ringBytes.Add(-int64(discardedBytes))
-			c.session.recvBuffered.Add(-int64(discardedBytes))
+			c.ringBytes.Add(-discardedBytes)
+			c.session.recvBuffered.Add(-discardedBytes)
 			if c.session.flow.enabled {
-				c.session.flow.OnRead(discardedBytes)
+				rem := discardedBytes
+				for rem > 0 {
+					chunk := rem
+					if chunk > math.MaxInt32 {
+						chunk = math.MaxInt32
+					}
+					c.session.flow.OnRead(int32(chunk))
+					rem -= chunk
+				}
 			}
 		}
 		c.ring.Close()
@@ -1028,6 +1053,21 @@ func (c *Channel) handleFinReliable(finOffset uint64) bool {
 	if c.relCleaned {
 		c.reorderMu.Unlock()
 		return true
+	}
+	if c.hasFin {
+		ok := c.finOffset == finOffset
+		c.reorderMu.Unlock()
+		return ok
+	}
+	if finOffset < c.readOffset {
+		c.reorderMu.Unlock()
+		return false
+	}
+	for _, rf := range c.reorderMap {
+		if rf.offset+uint64(rf.length) > finOffset {
+			c.reorderMu.Unlock()
+			return false
+		}
 	}
 	c.hasFin = true
 	c.finOffset = finOffset

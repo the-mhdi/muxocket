@@ -203,8 +203,8 @@ func DefaultConfig() *Config {
 		SystemPacketWriteBuffer:     DefaultSystemPacketWriteBuffer,
 		MaxUnknownChannelErrors:     128,
 		KeepAlive:                   true,
-		KeepAliveInterval:           5 * time.Second,
-		KeepAliveTimeout:            30 * time.Second,
+		KeepAliveInterval:           1 * time.Second,
+		KeepAliveTimeout:            8 * time.Second,
 		Reliability:                 false,
 		RetransmitTimeout:           150 * time.Millisecond,
 		MaxRetransmit:               16,
@@ -218,7 +218,7 @@ func DefaultConfig() *Config {
 		MaxSessions:                 DefaultMaxSessions,
 		SessionIDPoolSize:           DefaultSessionIDPoolSize,
 		SessionIDRotatePackets:      0,
-		AllowConnectionResumption:   false,
+		AllowConnectionResumption:   true,
 		ConnectionResumeTimeout:     5 * time.Second,
 		LingerOnCloseSession:        false,
 		LingerCloseTimeout:          3 * time.Second,
@@ -464,53 +464,68 @@ func (s *Session) onPeerUsedSessionID(sid uint64) {
 }
 
 func (s *Session) onNewSessionID(seq, retirePrior, sid uint64) {
-	if sid == 0 {
+	if sid == 0 || retirePrior > seq {
 		return
 	}
 	var retireSeqs [maxActiveSessionIDs]uint64
 	nRetire := 0
 
 	s.sidMgr.mu.Lock()
-	if seq >= s.sidMgr.retirePriorTo {
-		exists := false
-		for i := 0; i < s.sidMgr.activeCount; i++ {
-			if s.sidMgr.active[i].seq == seq || s.sidMgr.active[i].id == sid {
-				exists = true
-				break
-			}
-		}
-		if !exists && s.sidMgr.activeCount < maxActiveSessionIDs {
-			s.sidMgr.active[s.sidMgr.activeCount] = sessionIDEntry{seq: seq, id: sid}
-			s.sidMgr.activeCount++
-		}
+	if s.sidMgr.isServer {
+		s.sidMgr.mu.Unlock()
+		return
 	}
 	if retirePrior > s.sidMgr.retirePriorTo {
 		s.sidMgr.retirePriorTo = retirePrior
-		// If our active txSeq is being retired, switch to the lowest valid entry.
-		if s.sidMgr.txSeq < retirePrior {
-			for i := 0; i < s.sidMgr.activeCount; i++ {
-				if s.sidMgr.active[i].seq >= retirePrior {
-					s.sidMgr.prevTxSID = s.txSessionID.Load()
-					s.sidMgr.txSeq = s.sidMgr.active[i].seq
-					s.txSessionID.Store(s.sidMgr.active[i].id)
-					break
-				}
-			}
+	}
+
+	exists := false
+	for i := 0; i < s.sidMgr.activeCount; i++ {
+		if s.sidMgr.active[i].seq == seq || s.sidMgr.active[i].id == sid {
+			exists = true
+			break
 		}
-		dst := 0
+	}
+
+	// Evict retired entries BEFORE inserting so a full active table never drops a fresh SID.
+	if s.sidMgr.txSeq < s.sidMgr.retirePriorTo {
+		switched := false
 		for i := 0; i < s.sidMgr.activeCount; i++ {
-			e := s.sidMgr.active[i]
-			if e.seq < retirePrior && e.seq != s.sidMgr.txSeq {
-				if nRetire < len(retireSeqs) {
-					retireSeqs[nRetire] = e.seq
-					nRetire++
-				}
-				continue
+			if s.sidMgr.active[i].seq >= s.sidMgr.retirePriorTo {
+				s.sidMgr.prevTxSID = s.txSessionID.Load()
+				s.sidMgr.txSeq = s.sidMgr.active[i].seq
+				s.txSessionID.Store(s.sidMgr.active[i].id)
+				switched = true
+				break
 			}
-			s.sidMgr.active[dst] = e
-			dst++
 		}
-		s.sidMgr.activeCount = dst
+		if !switched && seq >= s.sidMgr.retirePriorTo {
+			s.sidMgr.prevTxSID = s.txSessionID.Load()
+			s.sidMgr.txSeq = seq
+			s.txSessionID.Store(sid)
+		}
+	}
+	dst := 0
+	for i := 0; i < s.sidMgr.activeCount; i++ {
+		e := s.sidMgr.active[i]
+		if e.seq < s.sidMgr.retirePriorTo && e.seq != s.sidMgr.txSeq {
+			if nRetire < len(retireSeqs) {
+				retireSeqs[nRetire] = e.seq
+				nRetire++
+			}
+			continue
+		}
+		s.sidMgr.active[dst] = e
+		dst++
+	}
+	for i := dst; i < s.sidMgr.activeCount; i++ {
+		s.sidMgr.active[i] = sessionIDEntry{}
+	}
+	s.sidMgr.activeCount = dst
+
+	if seq >= s.sidMgr.retirePriorTo && !exists && s.sidMgr.activeCount < maxActiveSessionIDs {
+		s.sidMgr.active[s.sidMgr.activeCount] = sessionIDEntry{seq: seq, id: sid}
+		s.sidMgr.activeCount++
 	}
 	s.sidMgr.mu.Unlock()
 
@@ -535,6 +550,10 @@ func (s *Session) onRetireSessionID(seq uint64) {
 	var retireFn func(uint64)
 
 	s.sidMgr.mu.Lock()
+	if !s.sidMgr.isServer {
+		s.sidMgr.mu.Unlock()
+		return
+	}
 	nowSec := time.Now().Unix()
 	if s.sidMgr.retireWinSec != nowSec {
 		s.sidMgr.retireWinSec = nowSec
@@ -580,6 +599,9 @@ func (s *Session) onRetireSessionID(seq uint64) {
 func (s *Session) RotateSessionID() error {
 	if s.isClosed() {
 		return ErrSessionClosed
+	}
+	if s.sidMgr.isServer {
+		return ErrNoSpareSessionID
 	}
 	oldSeq, _, ok := s.rotateSessionIDInternal()
 	if !ok {
@@ -684,7 +706,7 @@ func (s *Session) commitResumedSessionID(newSID uint64) (oldSeq uint64, rotated 
 
 func (s *Session) onPacketTransmitted() {
 	limit := s.config.SessionIDRotatePackets
-	if limit == 0 {
+	if limit == 0 || s.sidMgr.isServer {
 		return
 	}
 	if s.txPacketCount.Add(1)%limit == 0 {
@@ -1041,6 +1063,7 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 				continue
 			}
 
+			payloadAccepted := true
 			if dataLen > 0 {
 				if slabPtr != nil && *slabPtr != nil && pos == len(plain) && int(dataLen)*2 >= cap(**slabPtr) {
 					slab := *slabPtr
@@ -1048,6 +1071,7 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 					if s.config.Reliability {
 						if !ch.feedReliablePayload(offset, payload, slab, uint32(dataLen)) {
 							acceptPacket = false
+							payloadAccepted = false
 						}
 					} else if err := ch.feedPayload(payload, slab); err != nil {
 						s.creditDiscarded(uint32(dataLen))
@@ -1058,6 +1082,7 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 					if s.config.Reliability {
 						if !ch.feedReliable(offset, pCopy, uint32(dataLen)) {
 							acceptPacket = false
+							payloadAccepted = false
 						}
 					} else if err := ch.feed(pCopy); err != nil {
 						_ = defaultAllocator.Put(pCopy)
@@ -1068,7 +1093,11 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 
 			if isFin {
 				if s.config.Reliability {
-					ch.handleFinReliable(offset + dataLen)
+					if payloadAccepted {
+						if !ch.handleFinReliable(offset + dataLen) {
+							return false, true
+						}
+					}
 				} else {
 					ch.remoteClose()
 				}
@@ -1161,6 +1190,9 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 			}
 			newSID := binary.BigEndian.Uint64(plain[pos : pos+8])
 			pos += 8
+			if s.sidMgr.isServer || newSID == 0 || retirePrior > seq {
+				return false, true
+			}
 			s.onNewSessionID(seq, retirePrior, newSID)
 
 		case ft == frameTypeRetireSessionID:
@@ -1170,6 +1202,9 @@ func (s *Session) processPacketFrames(plain []byte, slabPtr **[]byte, pn uint64)
 				return false, true
 			}
 			pos += n
+			if !s.sidMgr.isServer {
+				return false, true
+			}
 			s.onRetireSessionID(seq)
 
 		default:

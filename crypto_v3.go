@@ -562,6 +562,16 @@ func (pc *packetCrypto) zeroize() {
 	pc.txMu.Unlock()
 }
 
+// computeX25519Shared parses a peer's 32-byte X25519 public key and computes the
+// ECDH shared secret, rejecting low-order points (all-zero output) per RFC 7748.
+func computeX25519Shared(myEphPriv *ecdh.PrivateKey, peerEphPubBytes []byte) ([]byte, error) {
+	peerEphPub, err := ecdh.X25519().NewPublicKey(peerEphPubBytes)
+	if err != nil {
+		return nil, err
+	}
+	return myEphPriv.ECDH(peerEphPub)
+}
+
 // rekeyOnResumption ratchets both TX and RX traffic keys (and baseMasterSecret)
 // with fresh ephemeral X25519 PFS material bound to the handshake transcript,
 // keeping header protection keys and monotonic packet numbers.
@@ -575,15 +585,23 @@ func (pc *packetCrypto) rekeyOnResumption(
 	if pc == nil {
 		return nil
 	}
-	peerEphPub, err := ecdh.X25519().NewPublicKey(peerEphPubBytes)
-	if err != nil {
-		return err
-	}
-	shared, err := myEphPriv.ECDH(peerEphPub)
+	shared, err := computeX25519Shared(myEphPriv, peerEphPubBytes)
 	if err != nil {
 		return err
 	}
 	defer wipeBytes(shared)
+	return pc.rekeyOnResumptionShared(shared, transcriptHash, resumeNonce, isClient)
+}
+
+func (pc *packetCrypto) rekeyOnResumptionShared(
+	shared []byte,
+	transcriptHash []byte,
+	resumeNonce uint16,
+	isClient bool,
+) error {
+	if pc == nil {
+		return nil
+	}
 
 	pc.txMu.Lock()
 	pc.rxMu.Lock()
@@ -688,7 +706,7 @@ func (pc *packetCrypto) sealAndProtect(pktBuf []byte, pnOffset, pnLen, plainLen 
 	if pc.keyUpdateLimit > 0 && pc.txPacketsInPhase.Add(1) > pc.keyUpdateLimit {
 		pc.txMu.Lock()
 		cur := pc.txCur.Load()
-		if pc.txPacketsInPhase.Load() > pc.keyUpdateLimit {
+		if !pc.closed && pc.txPacketsInPhase.Load() > pc.keyUpdateLimit {
 			if next, err := cur.nextKeyGen(pc.suite); err == nil {
 				pc.txCur.Store(next)
 				pc.txPacketsInPhase.Store(1)

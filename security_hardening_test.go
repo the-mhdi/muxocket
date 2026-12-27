@@ -2,12 +2,16 @@ package muxocket
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"io"
+	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -498,4 +502,497 @@ func TestListener_DefaultConfig_ResumptionSynced(t *testing.T) {
 	if err := cli.Resume(conn2); err != nil {
 		t.Fatalf("Resume failed: %v", err)
 	}
+}
+
+// ============================================================================
+// FINAL SECURITY AUDIT REGRESSION TESTS (H1, H2, M1, M3, M4, L2, L3, L4, L5)
+// ============================================================================
+
+// H1: Servers must reject client-sent NEW_SESSION_ID (preventing SID-table OOM and
+// txSessionID poisoning), clients must reject RETIRE_SESSION_ID and retirePrior > seq,
+// client NEW_SESSION_ID must evict before inserting when full, and Listener must cap sids.
+func TestSecurityAudit_H1_SessionIDRoleEnforcementAndCap(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.SessionIDPoolSize = 4
+	ln, srv, cli, cleanup := createUDPSessionPair(t, 1400, cfg)
+	defer cleanup()
+
+	origSrvSID := srv.ID()
+
+	// 1. Server receiving NEW_SESSION_ID from client MUST return malformed=true and leave state intact.
+	newSIDFrame := appendWriteFrame(nil, &writeFrame{
+		flag:        FLG_NEW_SID,
+		seq:         10,
+		retirePrior: 10,
+		sid:         0x1337,
+	}, nil, false)
+	if _, malformed := srv.processPacketFrames(newSIDFrame, nil, 100); !malformed {
+		t.Fatal("server accepted client-sent NEW_SESSION_ID instead of rejecting as malformed")
+	}
+	if srv.ID() != origSrvSID {
+		t.Fatalf("server txSessionID poisoned: got %x want %x", srv.ID(), origSrvSID)
+	}
+
+	// 2. Client receiving RETIRE_SESSION_ID from server MUST return malformed=true.
+	retireFrame := appendWriteFrame(nil, &writeFrame{flag: FLG_RETIRE_SID, seq: 0}, nil, false)
+	if _, malformed := cli.processPacketFrames(retireFrame, nil, 100); !malformed {
+		t.Fatal("client accepted server-sent RETIRE_SESSION_ID instead of rejecting as malformed")
+	}
+
+	// 3. Client receiving NEW_SESSION_ID with retirePrior > seq MUST return malformed=true.
+	badOrder := appendWriteFrame(nil, &writeFrame{
+		flag:        FLG_NEW_SID,
+		seq:         5,
+		retirePrior: 6,
+		sid:         0xCAFE,
+	}, nil, false)
+	if _, malformed := cli.processPacketFrames(badOrder, nil, 101); !malformed {
+		t.Fatal("client accepted NEW_SESSION_ID with retirePrior > seq")
+	}
+
+	// 4. Client with a full active SID table (8 entries) must evict < retirePrior BEFORE
+	// inserting a fresh SID so the newly issued SID is never dropped.
+	cli.sidMgr.mu.Lock()
+	cli.sidMgr.activeCount = maxActiveSessionIDs
+	for i := 0; i < maxActiveSessionIDs; i++ {
+		cli.sidMgr.active[i] = sessionIDEntry{seq: uint64(i), id: uint64(0x100 + i)}
+	}
+	cli.sidMgr.txSeq = 0
+	cli.sidMgr.retirePriorTo = 0
+	cli.txSessionID.Store(0x100)
+	cli.sidMgr.mu.Unlock()
+
+	cli.onNewSessionID(10, 8, 0x9999)
+	if cli.ID() != 0x9999 {
+		t.Fatalf("client failed to switch to fresh SID when evicting full table: got %x want 9999", cli.ID())
+	}
+	if !cli.isValidRxSessionID(0x9999) {
+		t.Fatal("fresh SID 0x9999 was dropped instead of inserted after eviction")
+	}
+
+	// 5. Listener.allocateExtraSessionID must enforce maxActiveSessionIDs hard cap.
+	ln.mu.RLock()
+	as := ln.sessions[origSrvSID]
+	ln.mu.RUnlock()
+	if as == nil {
+		t.Fatal("activeSession missing")
+	}
+	for i := 0; i < maxActiveSessionIDs*3; i++ {
+		_ = ln.allocateExtraSessionID(as)
+	}
+	ln.mu.RLock()
+	sidLen := len(as.sids)
+	ln.mu.RUnlock()
+	if sidLen > maxActiveSessionIDs {
+		t.Fatalf("activeSession.sids exceeded hard cap: got %d max %d", sidLen, maxActiveSessionIDs)
+	}
+}
+
+// H2: Zero-window probe responses must be rate-limited, and lossRecovery.sent must stay
+// strictly bounded when a peer never ACKs control-only or data packets.
+func TestSecurityAudit_H2_ZeroWindowProbeRateLimitAndSentCap(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.KeepAlive = false
+
+	bh := &blackholeConn{die: make(chan struct{})}
+	s := NewSessionWithID(bh, cfg, 0xABCD)
+	defer s.Close()
+
+	ch, err := s.OpenChannel("h2ch")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate 1 byte already read so SendCurrentUpdate is eligible.
+	s.flow.totalRead.Store(1)
+	ch.flow.totalRead.Store(1)
+
+	// Drain any pending frames and blast 50 zero-window probes within < 1ms.
+	for i := 0; i < 50; i++ {
+		s.flow.OnWindowUpdate(0, 0)
+		ch.flow.OnWindowUpdate(0, 0)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	lr := s.getRecovery()
+	lr.mu.Lock()
+	initialSent := len(lr.sent) - lr.sentHead
+	lr.mu.Unlock()
+	if initialSent > 4 {
+		t.Fatalf("zero-window probe flood was not rate-limited: sent=%d (want <= 4)", initialSent)
+	}
+
+	// Flood control-only (frameCount == 0) packets past maxTrackedSentPackets:
+	// lr.sent must shed & compact without growing past maxTrackedSentPackets, keeping PN order.
+	now := time.Now()
+	for i := uint64(0); i < maxTrackedSentPackets+500; i++ {
+		sp := acquireSentPacket(1000+i, now, 64, true, true)
+		lr.onPacketSent(sp)
+	}
+	lr.mu.Lock()
+	afterCtrlLen := len(lr.sent) - lr.sentHead
+	afterCtrlUnacked := lr.unackedCount
+	sorted := true
+	for i := lr.sentHead + 1; i < len(lr.sent); i++ {
+		if lr.sent[i].pn <= lr.sent[i-1].pn {
+			sorted = false
+			break
+		}
+	}
+	lr.mu.Unlock()
+	if afterCtrlLen > maxTrackedSentPackets || afterCtrlUnacked > maxTrackedSentPackets {
+		t.Fatalf("lr.sent exceeded cap on control-only flood: len=%d unacked=%d max=%d",
+			afterCtrlLen, afterCtrlUnacked, maxTrackedSentPackets)
+	}
+	if !sorted {
+		t.Fatal("lr.sent lost ascending PN order after control-only compaction")
+	}
+
+	// Now flood data-bearing (frameCount > 0) packets past maxTrackedSentPackets on a fresh session:
+	// session must close cleanly instead of growing memory unboundedly.
+	bh2 := &blackholeConn{die: make(chan struct{})}
+	s2 := NewSessionWithID(bh2, cfg, 0xABCE)
+	defer s2.Close()
+	lr2 := s2.getRecovery()
+	for i := uint64(0); i <= maxTrackedSentPackets+10; i++ {
+		sp := acquireSentPacket(i, now, 64, true, true)
+		sp.addFrame(sentFrameRef{kind: sentFrameRst, chID: 1})
+		lr2.onPacketSent(sp)
+	}
+	select {
+	case <-s2.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not close when unacked data/control-retx packets exceeded maxTrackedSentPackets")
+	}
+}
+
+// M1: Malicious 62-bit ackDelayUs varints that overflow int64 nanoseconds to negative
+// must never poison SRTT, RTTVAR, PTO, or lossDelay.
+func TestSecurityAudit_M1_AckDelayOverflowClamped(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	// Direct unit check on rttStats.update with negative ackDelay.
+	r := newRTTStats(50*time.Millisecond, 10*time.Millisecond)
+	r.update(10*time.Millisecond, 0)
+	r.update(10*time.Millisecond, -100*time.Hour)
+	if r.smoothedRTT > 50*time.Millisecond || r.smoothedRTT < 0 {
+		t.Fatalf("negative ackDelay poisoned smoothedRTT: %v", r.smoothedRTT)
+	}
+	if r.pto() > 200*time.Millisecond || r.pto() < 0 {
+		t.Fatalf("negative ackDelay poisoned PTO: %v", r.pto())
+	}
+
+	// End-to-end onAckReceived check with crafted overflowing ackDelayUs values.
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.KeepAlive = false
+	bh := &blackholeConn{die: make(chan struct{})}
+	s := NewSessionWithID(bh, cfg, 0x1111)
+	defer s.Close()
+
+	lr := s.getRecovery()
+	t0 := time.Now()
+	lr.onPacketSent(acquireSentPacket(0, t0, 1200, true, true))
+	lr.onPacketSent(acquireSentPacket(1, t0.Add(5*time.Millisecond), 1200, true, true))
+
+	af0 := ackFrame{largestAcked: 0, ackDelayUs: 0, rangeCount: 1, ranges: [maxAckRanges]ackRange{{low: 0, high: 0}}}
+	lr.onAckReceived(&af0, t0.Add(10*time.Millisecond), 2)
+
+	// 18_446_744_072_709_551 * 1000 wraps int64 to ~ -1 second!
+	af1 := ackFrame{
+		largestAcked: 1,
+		ackDelayUs:   18_446_744_072_709_551,
+		rangeCount:   1,
+		ranges:       [maxAckRanges]ackRange{{low: 1, high: 1}},
+	}
+	lr.onAckReceived(&af1, t0.Add(15*time.Millisecond), 2)
+
+	lr.mu.Lock()
+	srtt := lr.rtt.smoothedRTT
+	pto := lr.rtt.pto()
+	lossD := lr.rtt.lossDelay()
+	lr.mu.Unlock()
+
+	if srtt <= 0 || srtt > 50*time.Millisecond {
+		t.Fatalf("overflowing ackDelayUs poisoned srtt: %v", srtt)
+	}
+	if pto <= 0 || pto > 200*time.Millisecond {
+		t.Fatalf("overflowing ackDelayUs poisoned pto: %v", pto)
+	}
+	if lossD <= 0 || lossD > 100*time.Millisecond {
+		t.Fatalf("overflowing ackDelayUs poisoned lossDelay: %v", lossD)
+	}
+}
+
+// M3: negotiatedConfig must reject tiny frames and extreme server-advertised windows,
+// and maxReorderEntries must be capped against memory amplification / 32-bit overflow.
+func TestSecurityAudit_M3_NegotiatedConfigBoundsAndReorderCap(t *testing.T) {
+	local := DefaultConfig()
+
+	badCases := []struct {
+		name string
+		resp responderHandshakeMessage
+	}{
+		{
+			name: "tiny_frame_1B",
+			resp: responderHandshakeMessage{
+				MaxFrameDataLen:      1,
+				InitialStreamWindow:  64 * 1024,
+				InitialSessionWindow: 128 * 1024,
+				ChosenCipher:         CipherAES128GCM,
+			},
+		},
+		{
+			name: "huge_stream_window_2GiB",
+			resp: responderHandshakeMessage{
+				MaxFrameDataLen:      1400,
+				InitialStreamWindow:  math.MaxInt32,
+				InitialSessionWindow: 1024 * 1024,
+				ChosenCipher:         CipherAES128GCM,
+			},
+		},
+		{
+			name: "huge_session_window_2GiB",
+			resp: responderHandshakeMessage{
+				MaxFrameDataLen:      1400,
+				InitialStreamWindow:  1024 * 1024,
+				InitialSessionWindow: math.MaxInt32,
+				ChosenCipher:         CipherAES128GCM,
+			},
+		},
+	}
+	for _, tc := range badCases {
+		if _, err := negotiatedConfig(local, &tc.resp); !errors.Is(err, ErrInvalidHandshake) {
+			t.Fatalf("%s: expected ErrInvalidHandshake, got %v", tc.name, err)
+		}
+	}
+
+	// Valid config within bounds succeeds.
+	okResp := responderHandshakeMessage{
+		MaxFrameDataLen:      1352,
+		InitialStreamWindow:  4 * 1024 * 1024,
+		InitialSessionWindow: 16 * 1024 * 1024,
+		ChosenCipher:         CipherAES128GCM,
+	}
+	if _, err := negotiatedConfig(local, &okResp); err != nil {
+		t.Fatalf("valid negotiatedConfig failed: %v", err)
+	}
+
+	// Channel.maxReorderEntries hard cap even under extreme local window + tiny frame size.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	cfg := DefaultConfig()
+	cfg.KeepAlive = false
+	cfg.InitialStreamWindow = math.MaxInt32
+	cfg.MaxFrameDataSize = 1
+	s := NewSession(c1, cfg)
+	defer s.Close()
+	ch, _ := s.OpenChannel("cap")
+	if got := ch.maxReorderEntries(); got != maxReorderEntriesHardCap {
+		t.Fatalf("maxReorderEntries=%d, want hard cap %d", got, maxReorderEntriesHardCap)
+	}
+}
+
+// M4 + L4: Forged changed-address resumption packets must hit the stateless Retry gate
+// BEFORE Ed25519 verification, and low-order X25519 keys on resumption must reject
+// atomically without disrupting the live session subConn.
+func TestSecurityAudit_M4_L4_ResumptionRetryBeforeVerifyAndLowOrderX25519(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	_, cliPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.AllowConnectionResumption = true
+	cfg.StatelessRetry = RetryAuto
+
+	pconn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := ListenPacket(pconn, 1400, cfg)
+	if err != nil {
+		_ = pconn.Close()
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvCh := make(chan *Session, 1)
+	go func() {
+		if s, err := ln.Accept(); err == nil {
+			srvCh <- s
+		}
+	}()
+
+	rawCli, err := net.Dial("udp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawCli.Close()
+
+	d := Dialer{Config: cfg, PrivateKey: cliPriv}
+	cli, err := d.Dial(rawCli)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer cli.Close()
+	srv := <-srvCh
+	defer srv.Close()
+
+	// 1. M4: From a changed UDP port, send a resumption Init with a FORGED signature and NO token.
+	// Server must issue 45B PKT_RETRY in Step 2b BEFORE running Ed25519 verification.
+	spoof, err := net.Dial("udp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spoof.Close()
+
+	forgedInit, err := BuildInitiatorHandshake(cli.ID(), 1, cliPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedInit[len(forgedInit)-1] ^= 0xFF // corrupt Ed25519 signature
+
+	if _, err := spoof.Write(forgedInit); err != nil {
+		t.Fatal(err)
+	}
+	_ = spoof.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	reply := make([]byte, 256)
+	n, err := spoof.Read(reply)
+	if err != nil || n != longHeaderLen+retryPayloadLen || reply[0] != longPktRetry {
+		t.Fatalf("expected 45B PKT_RETRY before Ed25519 verify on changed-addr forged resume, got n=%d type=0x%02x err=%v", n, reply[0], err)
+	}
+
+	// 2. L4: Complete Retry with a valid client signature but an ALL-ZERO (low-order) X25519 key.
+	// Server must reject ECDH atomically without swapping subConn or sending PKT_HANDSHAKE_RESP.
+	_, tok, ok := parseRetryPacket(reply[longHeaderLen:n])
+	if !ok {
+		t.Fatal("failed to parse Retry token")
+	}
+	var zeroX25519 [32]byte
+	lowOrderInit, _, err := buildInitiatorHandshakeFull(cli.ID(), 2, cliPriv, zeroX25519[:], CipherAES128GCM, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spoof.Write(lowOrderInit); err != nil {
+		t.Fatal(err)
+	}
+	_ = spoof.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if rn, rerr := spoof.Read(reply); rerr == nil {
+		t.Fatalf("expected no PKT_HANDSHAKE_RESP for low-order X25519 resumption, got %d bytes", rn)
+	}
+
+	// Original session must still transfer data cleanly on its untouched subConn.
+	chCli, _ := cli.OpenChannel("alive")
+	chSrv, _ := srv.OpenChannel("alive")
+	msg := []byte("untouched-by-low-order-resume")
+	go func() { _, _ = chCli.Write(msg) }()
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(chSrv, got); err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("original session disrupted: got %q err=%v", got, err)
+	}
+}
+
+type buggyCountBatchReader struct {
+	net.PacketConn
+	calls atomic.Int32
+}
+
+func (b *buggyCountBatchReader) ResolveSourceAddr(_ []byte) net.Addr { return nil }
+func (b *buggyCountBatchReader) ReadPacketsRaw(_ []RawPacketSlot) (int, error) {
+	switch b.calls.Add(1) {
+	case 1:
+		return 9999, nil // out-of-bounds positive count
+	case 2:
+		return -5, nil // negative count
+	default:
+		return 0, net.ErrClosed
+	}
+}
+
+// L2 + L3 + L5: NewBufferRing huge capacity clamp, FIN final-size immutability,
+// listener private-key zeroization on Close, and buggy BatchPacketReader count clamping.
+func TestSecurityAudit_L2_L3_L5_MiscHardening(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	// L3: NewBufferRing with capacity overflowing uint32 (on 64-bit) must not panic.
+	hugeCap := math.MaxInt
+	if u := uint64(1)<<32 + 1; uint64(hugeCap) > u {
+		hugeCap = int(u)
+	}
+	rb := NewBufferRing(hugeCap)
+	if rb.pChunk == nil || rb.pChunk.cap != MaxChunkCap {
+		t.Fatalf("unexpected chunk cap for huge NewBufferRing: %+v", rb.pChunk)
+	}
+	rb.Close()
+
+	// L5a: FIN final-size immutability (RFC 9000 Section 4.5).
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	cfg := DefaultConfig()
+	cfg.Reliability = true
+	cfg.KeepAlive = false
+	s := NewSession(c1, cfg)
+	defer s.Close()
+	ch, _ := s.OpenChannel("fin")
+
+	if !ch.handleFinReliable(100) {
+		t.Fatal("initial FIN at offset 100 failed")
+	}
+	if !ch.handleFinReliable(100) {
+		t.Fatal("duplicate FIN at same offset 100 failed")
+	}
+	if ch.handleFinReliable(99) || ch.handleFinReliable(101) {
+		t.Fatal("conflicting FIN offset was accepted (FINAL_SIZE_ERROR violated)")
+	}
+	p := defaultAllocator.Get(10)
+	if ch.feedReliable(95, p, 10) {
+		t.Fatal("data extending past finOffset was accepted")
+	}
+
+	// L5b: Listener.Close() wipes serverPrivKey.
+	_, srvPriv, _ := ed25519.GenerateKey(rand.Reader)
+	lnCfg := DefaultConfig()
+	lnCfg.PrivateKey = srvPriv
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := Listen(rawLn, lnCfg)
+	if err != nil {
+		_ = rawLn.Close()
+		t.Fatal(err)
+	}
+	keyRef := ln.serverPrivKey
+	_ = ln.Close()
+	for i, b := range keyRef {
+		if b != 0 {
+			t.Fatalf("Listener.serverPrivKey byte %d was not zeroized on Close", i)
+		}
+	}
+
+	// L2: Buggy BatchPacketReader returning out-of-bounds count must NOT panic Listener.
+	udpPconn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buggy := &buggyCountBatchReader{PacketConn: udpPconn}
+	pln, err := ListenPacket(buggy, 1400, DefaultConfig())
+	if err != nil {
+		_ = udpPconn.Close()
+		t.Fatal(err)
+	}
+	_, _ = pln.Accept() // waits until buggy returns net.ErrClosed without panicking
+	_ = pln.Close()
 }

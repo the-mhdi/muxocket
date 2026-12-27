@@ -130,8 +130,23 @@ func newConnectedRawIPTx(ipConn *net.IPConn) *rawIPTx {
 		tx.msgs[i].hdr.Iov = &tx.iovs[i]
 		tx.msgs[i].hdr.SetIovlen(1)
 	}
+	tx.writeFn = tx.doSendConnected
 	tx.mmsgFn = tx.doSendMmsg
 	return tx
+}
+
+func (tx *rawIPTx) doSendConnected(fd uintptr) bool {
+	for {
+		_, err := unix.Write(int(fd), tx.buf)
+		if err == unix.EINTR {
+			continue
+		}
+		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+			return false
+		}
+		tx.err = err
+		return true
+	}
 }
 
 func (tx *rawIPTx) doSend(fd uintptr) bool {
@@ -164,6 +179,9 @@ func (tx *rawIPTx) doSendMmsg(fd uintptr) bool {
 }
 
 func (tx *rawIPTx) write(b []byte) (int, error) {
+	if tx == nil || tx.writeFn == nil {
+		return 0, net.ErrClosed
+	}
 	tx.mu.Lock()
 	tx.buf = b
 	tx.err = nil
@@ -324,6 +342,9 @@ func (rx *rawIPv4BatchRx) ReadPacketsRaw(slots []RawPacketSlot) (int, error) {
 
 		out := 0
 		for i := 0; i < count; i++ {
+			if (rx.msgs[i].hdr.Flags & unix.MSG_TRUNC) != 0 {
+				continue
+			}
 			n := int(rx.msgs[i].len)
 			b := *slots[i].Buf
 			if n <= 0 || n > len(b) {

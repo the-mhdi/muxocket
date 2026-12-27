@@ -18,6 +18,7 @@ const (
 	maxPacketQueueBytes = 4 * 1024 * 1024 // 4 MiB slab cap per datagram subConn across all MTUs
 	minPacketQueueDepth = 256
 	maxPacketQueueDepth = 4096
+	maxHeaderHeadroom   = 4096
 )
 
 // ============================================================================
@@ -258,8 +259,13 @@ func ListenPacket(packetConn net.PacketConn, MTU int, config ...*Config) (*Liste
 	peerWriters, _ := packetConn.(PeerWriterFactory)
 
 	headroom := 0
-	if hh, ok := packetConn.(PacketHeaderHeadroom); ok && hh.HeaderHeadroom() > 0 {
-		headroom = hh.HeaderHeadroom()
+	if hh, ok := packetConn.(PacketHeaderHeadroom); ok {
+		if h := hh.HeaderHeadroom(); h > 0 {
+			if h > maxHeaderHeadroom {
+				h = maxHeaderHeadroom
+			}
+			headroom = h
+		}
 	} else if udpConn == nil {
 		headroom = 64
 	}
@@ -419,13 +425,44 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 		}
 	}
 
+	reqAddrDigest := computeAddrDigest(raddr, udpAddrPort)
+	retryVerified := false
+
+	// Step 2b: Anti-amplification & CPU-DoS gate for changed-address datagram resumption.
+	// Enforce stateless Retry BEFORE running Ed25519 verification so spoofed-IP resumption
+	// floods knowing a cleartext SessionID cannot burn Ed25519 CPU or starve resumeSem.
+	if parsedMsg.SessionID != 0 {
+		if !ln.AllowConnectionResumption {
+			return
+		}
+		candidate, exists := ln.getSession(parsedMsg.SessionID)
+		if !exists || parsedMsg.Nonce == 0 || uint32(parsedMsg.Nonce) <= candidate.nonce.Load() {
+			return
+		}
+		if ln.retry != nil && ln.retry.mode != RetryNever {
+			candidate.resumeMu.Lock()
+			addrChanged := reqAddrDigest != candidate.addrDigest
+			candidate.resumeMu.Unlock()
+			if addrChanged {
+				if len(parsedMsg.RetryToken) == 0 {
+					tok := ln.retry.issueToken(raddr, udpAddrPort)
+					retryPkt := buildRetryPacket(parsedMsg.Random[:8], &tok)
+					_ = ln.writeRawPacket(retryPkt[:], raddr, udpAddrPort)
+					return
+				}
+				if !ln.retry.verifyToken(parsedMsg.RetryToken, raddr, udpAddrPort) {
+					return
+				}
+				retryVerified = true
+			}
+		}
+	}
+
 	// Step 3: Cryptographic Ed25519 signature + peer verification.
 	parsedMsg, activeSess, isResumption, err := ln.verifyParsedInitiator(parsedMsg, payload)
 	if err != nil {
 		return
 	}
-
-	reqAddrDigest := computeAddrDigest(raddr, udpAddrPort)
 
 	if isResumption {
 		activeSess.resumeMu.Lock()
@@ -439,9 +476,8 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 			return
 		}
 
-		// Anti-amplification / path-validation gate: require a single-use stateless Retry
-		// cookie whenever UDP/datagram resumption arrives from a changed peer address.
-		if reqAddrDigest != activeSess.addrDigest && ln.retry != nil && ln.retry.mode != RetryNever {
+		// Re-check under resumeMu in case a concurrent resumption migrated addrDigest after Step 2b.
+		if !retryVerified && reqAddrDigest != activeSess.addrDigest && ln.retry != nil && ln.retry.mode != RetryNever {
 			if len(parsedMsg.RetryToken) == 0 {
 				tok := ln.retry.issueToken(raddr, udpAddrPort)
 				retryPkt := buildRetryPacket(parsedMsg.Random[:8], &tok)
@@ -460,6 +496,13 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 			activeSess.resumeMu.Unlock()
 			return
 		}
+		shared, err := computeX25519Shared(ephPriv, parsedMsg.EphemeralX25519Pub[:])
+		if err != nil {
+			activeSess.resumeMu.Unlock()
+			return
+		}
+		defer wipeBytes(shared)
+
 		suite := activeSess.session.CipherSuite()
 		if suite == CipherAuto {
 			suite = CipherAES128GCM
@@ -496,7 +539,7 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 		}
 
 		keysHash := computeKeysTranscript(payload, res[longHeaderLen:longHeaderLen+responderSignedFieldsLen])
-		if err := activeSess.session.crypto.rekeyOnResumption(ephPriv, parsedMsg.EphemeralX25519Pub[:], keysHash[:], parsedMsg.Nonce, false); err != nil {
+		if err := activeSess.session.crypto.rekeyOnResumptionShared(shared, keysHash[:], parsedMsg.Nonce, false); err != nil {
 			if prevWriter != nil {
 				activeSess.session.writer.alterConn(prevWriter)
 			}
@@ -543,6 +586,7 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 	if err != nil {
 		return
 	}
+	defer wipeBytes(priv)
 	ephPriv, err := generateEphemeralX25519()
 	if err != nil {
 		return
@@ -618,6 +662,11 @@ func (ln *Listener) dispatchPacket(data []byte, pBuf *[]byte, rawFrame []byte, r
 			if ln.fastIPv4Read {
 				// Lazily extract source IPv4 from raw IPv4 header bytes [12:16]
 				// ONLY on admitted handshake/resumption packets (0 allocs on 1-RTT data & dropped floods).
+				if len(rawFrame) < 20 {
+					<-sem
+					_ = defaultAllocator.Put(pBuf)
+					return
+				}
 				srcIP := make(net.IP, 4)
 				copy(srcIP, rawFrame[12:16])
 				raddr = &net.IPAddr{IP: srcIP}
@@ -744,6 +793,11 @@ func (ln *Listener) packetReadLoopBatched(MTU, bufSize int) {
 			return
 		}
 
+		if count < 0 {
+			count = 0
+		} else if count > len(slots) {
+			count = len(slots)
+		}
 		for i := 0; i < count; i++ {
 			pBuf := slots[i].Buf
 			off, length := slots[i].Offset, slots[i].Length

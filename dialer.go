@@ -24,6 +24,8 @@ const (
 	defaultDatagramBufSize     = 2048
 	maxUDPPayload              = 65535
 	maxHandshakeVerifyFailures = 64
+	minNegotiatedFrameDataLen  = 64
+	maxNegotiatedWindow        = 64 * 1024 * 1024 // 64 MiB default cap on server-advertised windows
 )
 
 var (
@@ -150,11 +152,19 @@ func clientHandshake(conn net.Conn, cfg *Config, priv ed25519.PrivateKey) (*Sess
 // negotiatedConfig applies the listener-advertised parameters to a copy of
 // the local config, validating them first.
 func negotiatedConfig(local *Config, resp *responderHandshakeMessage) (*Config, error) {
-	if resp.MaxFrameDataLen == 0 || resp.MaxFrameDataLen > MaxAllocSize-64 {
+	if resp.MaxFrameDataLen < minNegotiatedFrameDataLen || resp.MaxFrameDataLen > MaxAllocSize-64 {
 		return nil, fmt.Errorf("%w: max frame data size %d", ErrInvalidHandshake, resp.MaxFrameDataLen)
 	}
-	if resp.InitialStreamWindow == 0 || resp.InitialStreamWindow > math.MaxInt32 ||
-		resp.InitialSessionWindow > math.MaxInt32 {
+	maxStreamWin := uint32(maxNegotiatedWindow)
+	if local.InitialStreamWindow > maxStreamWin && local.InitialStreamWindow <= math.MaxInt32 {
+		maxStreamWin = local.InitialStreamWindow
+	}
+	maxSessWin := uint32(maxNegotiatedWindow)
+	if local.InitialSessionWindow > maxSessWin && local.InitialSessionWindow <= math.MaxInt32 {
+		maxSessWin = local.InitialSessionWindow
+	}
+	if resp.InitialStreamWindow == 0 || resp.InitialStreamWindow > maxStreamWin ||
+		resp.InitialSessionWindow > maxSessWin {
 		return nil, fmt.Errorf("%w: window sizes", ErrInvalidHandshake)
 	}
 
@@ -575,8 +585,13 @@ func wrapTransport(conn net.Conn) net.Conn {
 	batchWriter := setupClientBatchTx(conn)
 
 	headroom := 0
-	if hh, ok := conn.(PacketHeaderHeadroom); ok && hh.HeaderHeadroom() > 0 {
-		headroom = hh.HeaderHeadroom()
+	if hh, ok := conn.(PacketHeaderHeadroom); ok {
+		if h := hh.HeaderHeadroom(); h > 0 {
+			if h > maxHeaderHeadroom {
+				h = maxHeaderHeadroom
+			}
+			headroom = h
+		}
 	} else if isRawIP || hasRawReader || batchReader != nil {
 		headroom = 64
 	}
@@ -793,7 +808,7 @@ func (c *datagramConn) ReadPacket() ([]byte, *[]byte, error) {
 				}
 				seg := c.groData[c.groOff:end]
 				c.groOff = end
-				if len(seg) == 0 {
+				if len(seg) == 0 || len(seg) > readCap {
 					continue
 				}
 				p := defaultAllocator.Get(len(seg))
@@ -849,6 +864,11 @@ func (c *datagramConn) ReadPacket() ([]byte, *[]byte, error) {
 					continue
 				}
 				return nil, nil, err
+			}
+			if count < 0 {
+				count = 0
+			} else if count > len(c.rxSlots) {
+				count = len(c.rxSlots)
 			}
 			c.rxIdx = 0
 			c.rxCount = count

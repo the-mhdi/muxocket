@@ -81,6 +81,9 @@ func chunkPoolIdx(cap int) int {
 }
 
 func newChunk(capacity int) *chunk {
+	if capacity > MaxChunkCap {
+		capacity = MaxChunkCap
+	}
 	c := MinChunkCap
 	if capacity > MinChunkCap {
 		c = 1 << bits.Len32(uint32(capacity-1))

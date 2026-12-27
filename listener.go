@@ -165,9 +165,18 @@ func Listen(listener net.Listener, config *Config) (*Listener, error) {
 }
 
 func (ln *Listener) responderPrivateKey() (ed25519.PrivateKey, error) {
-	if len(ln.serverPrivKey) == ed25519.PrivateKeySize {
-		return ln.serverPrivKey, nil
+	ln.mu.RLock()
+	if ln.closed.Load() {
+		ln.mu.RUnlock()
+		return nil, ErrListenerClosed
 	}
+	if len(ln.serverPrivKey) == ed25519.PrivateKeySize {
+		cp := make(ed25519.PrivateKey, ed25519.PrivateKeySize)
+		copy(cp, ln.serverPrivKey)
+		ln.mu.RUnlock()
+		return cp, nil
+	}
+	ln.mu.RUnlock()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	return priv, err
 }
@@ -286,12 +295,18 @@ func (ln *Listener) Close() error {
 		})
 
 		ln.mu.Lock()
+		if len(ln.serverPrivKey) > 0 {
+			wipeBytes(ln.serverPrivKey)
+			ln.serverPrivKey = nil
+		}
 		seen := make(map[*activeSession]struct{}, ln.sessionCount)
+		forgotten := make([]*activeSession, 0, ln.sessionCount)
 		toClose := make([]*Session, 0, ln.sessionCount)
 		for id, as := range ln.sessions {
 			if _, ok := seen[as]; !ok {
 				seen[as] = struct{}{}
 				as.forgotten = true
+				forgotten = append(forgotten, as)
 				toClose = append(toClose, as.session)
 			}
 			delete(ln.sessions, id)
@@ -314,6 +329,11 @@ func (ln *Listener) Close() error {
 		}
 		ln.mu.Unlock()
 
+		for _, as := range forgotten {
+			as.resumeMu.Lock()
+			wipeBytes(as.responderPrivateKey[:])
+			as.resumeMu.Unlock()
+		}
 		for _, s := range toClose {
 			_ = s.Close()
 		}
@@ -569,7 +589,7 @@ func (ln *Listener) registerNewActiveSession(sid uint64, s *Session, pubKey []by
 func (ln *Listener) allocateExtraSessionID(as *activeSession) uint64 {
 	ln.mu.Lock()
 	defer ln.mu.Unlock()
-	if ln.closed.Load() || as.forgotten || as.session.isClosed() {
+	if ln.closed.Load() || as.forgotten || as.session.isClosed() || len(as.sids) >= maxActiveSessionIDs {
 		return 0
 	}
 	sid := ln.nextSessionIDLocked()
@@ -666,6 +686,11 @@ func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
+		shared, err := computeX25519Shared(ephPriv, parsedMsg.EphemeralX25519Pub[:])
+		if err != nil {
+			return nil, false, err
+		}
+		defer wipeBytes(shared)
 		suite := session.session.CipherSuite()
 		if suite == CipherAuto {
 			suite = CipherAES128GCM
@@ -687,7 +712,7 @@ func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
 
 		prevWriter := session.session.writer.swapConn(nil)
 		keysHash := computeKeysTranscript(initPayload, res[longHeaderLen:longHeaderLen+responderSignedFieldsLen])
-		if err := session.session.crypto.rekeyOnResumption(ephPriv, parsedMsg.EphemeralX25519Pub[:], keysHash[:], parsedMsg.Nonce, false); err != nil {
+		if err := session.session.crypto.rekeyOnResumptionShared(shared, keysHash[:], parsedMsg.Nonce, false); err != nil {
 			if prevWriter != nil {
 				session.session.writer.alterConn(prevWriter)
 			}
@@ -717,6 +742,7 @@ func (ln *Listener) handshake(conn net.Conn) (*activeSession, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	defer wipeBytes(priv)
 	ephPriv, err := generateEphemeralX25519()
 	if err != nil {
 		return nil, false, err
@@ -847,6 +873,10 @@ func (ln *Listener) forgetSession(as *activeSession) {
 	}
 	as.sids = nil
 	ln.mu.Unlock()
+
+	as.resumeMu.Lock()
+	wipeBytes(as.responderPrivateKey[:])
+	as.resumeMu.Unlock()
 }
 
 func (ln *Listener) deleteSession(id uint64) {

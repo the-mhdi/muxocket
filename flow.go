@@ -7,23 +7,25 @@ import (
 )
 
 const (
-	DefaultInitialStreamWindow  uint32 = 1 * 1024 * 1024 // 1 MB per channel
-	DefaultInitialSessionWindow uint32 = 4 * 1024 * 1024 // 4 MB per session
-	DefaultWindowUpdateRatio    uint32 = 4               // Replenish at 1/4 window consumed
+	DefaultInitialStreamWindow  uint32        = 1 * 1024 * 1024 // 1 MB per channel
+	DefaultInitialSessionWindow uint32        = 4 * 1024 * 1024 // 4 MB per session
+	DefaultWindowUpdateRatio    uint32        = 4               // Replenish at 1/4 window consumed
+	minZeroWindowProbeInterval  time.Duration = 100 * time.Millisecond
 )
 
 type StreamFlow struct {
-	channel       *Channel
-	winNotify     chan struct{}
-	totalDeducted atomic.Uint64
-	peerConsumed  atomic.Uint64
-	totalRead     atomic.Uint64
-	sendCredits   atomic.Int32
-	consumed      atomic.Int32
-	unflushed     atomic.Int32
-	initialWindow int32
-	threshold     int32
-	updPending    atomic.Bool
+	channel         *Channel
+	winNotify       chan struct{}
+	totalDeducted   atomic.Uint64
+	peerConsumed    atomic.Uint64
+	totalRead       atomic.Uint64
+	lastProbeRespNs atomic.Int64
+	sendCredits     atomic.Int32
+	consumed        atomic.Int32
+	unflushed       atomic.Int32
+	initialWindow   int32
+	threshold       int32
+	updPending      atomic.Bool
 }
 
 func (sf *StreamFlow) init(initialWindow int32, ch *Channel) {
@@ -189,7 +191,7 @@ func (sf *StreamFlow) addCreditsClamped(delta uint64) {
 
 func (sf *StreamFlow) OnWindowUpdate(delta uint32, cumOffset uint64) {
 	if delta == 0 && cumOffset == 0 {
-		sf.SendCurrentUpdate()
+		sf.sendCurrentUpdate(true)
 		return
 	}
 	if cumOffset == 0 {
@@ -260,8 +262,19 @@ func (sf *StreamFlow) flushUpdate() {
 // SendCurrentUpdate queues a cumulative FLG_UPD reflecting totalRead so far.
 // Used on session resumption and in response to zero-window probes.
 func (sf *StreamFlow) SendCurrentUpdate() {
+	sf.sendCurrentUpdate(false)
+}
+
+func (sf *StreamFlow) sendCurrentUpdate(rateLimited bool) {
 	if sf.totalRead.Load() == 0 {
 		return
+	}
+	if rateLimited {
+		now := time.Now().UnixNano()
+		last := sf.lastProbeRespNs.Load()
+		if now-last < int64(minZeroWindowProbeInterval) || !sf.lastProbeRespNs.CompareAndSwap(last, now) {
+			return
+		}
 	}
 	if !sf.updPending.CompareAndSwap(false, true) {
 		return
@@ -278,17 +291,18 @@ func (sf *StreamFlow) SendCurrentUpdate() {
 }
 
 type SessionFlow struct {
-	session       *Session
-	totalDeducted atomic.Uint64
-	peerConsumed  atomic.Uint64
-	totalRead     atomic.Uint64
-	sendCredits   atomic.Int32
-	consumed      atomic.Int32
-	unflushed     atomic.Int32
-	initialWindow int32
-	threshold     int32
-	updPending    atomic.Bool
-	enabled       bool
+	session         *Session
+	totalDeducted   atomic.Uint64
+	peerConsumed    atomic.Uint64
+	totalRead       atomic.Uint64
+	lastProbeRespNs atomic.Int64
+	sendCredits     atomic.Int32
+	consumed        atomic.Int32
+	unflushed       atomic.Int32
+	initialWindow   int32
+	threshold       int32
+	updPending      atomic.Bool
+	enabled         bool
 }
 
 func (sf *SessionFlow) init(initialWindow int32, s *Session) {
@@ -356,7 +370,7 @@ func (sf *SessionFlow) OnWindowUpdate(delta uint32, cumOffset uint64) {
 		return
 	}
 	if delta == 0 && cumOffset == 0 {
-		sf.SendCurrentUpdate()
+		sf.sendCurrentUpdate(true)
 		return
 	}
 	if cumOffset == 0 {
@@ -412,8 +426,19 @@ func (sf *SessionFlow) flushUpdate() {
 }
 
 func (sf *SessionFlow) SendCurrentUpdate() {
+	sf.sendCurrentUpdate(false)
+}
+
+func (sf *SessionFlow) sendCurrentUpdate(rateLimited bool) {
 	if !sf.enabled || sf.totalRead.Load() == 0 {
 		return
+	}
+	if rateLimited {
+		now := time.Now().UnixNano()
+		last := sf.lastProbeRespNs.Load()
+		if now-last < int64(minZeroWindowProbeInterval) || !sf.lastProbeRespNs.CompareAndSwap(last, now) {
+			return
+		}
 	}
 	if !sf.updPending.CompareAndSwap(false, true) {
 		return

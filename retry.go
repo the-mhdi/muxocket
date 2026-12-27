@@ -35,7 +35,7 @@ const (
 	retrySecretRotateAfter = 5 * time.Minute
 	maxSpentRetrySalts     = 65536
 
-	DefaultMaxSessions           = 4096
+	DefaultMaxSessions           = 65536
 	DefaultRetryTriggerThreshold = 128
 )
 
