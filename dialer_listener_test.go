@@ -440,6 +440,7 @@ func TestListener_SessionResumption_ReplayAttackRejected(t *testing.T) {
 		id:      sid,
 		session: NewSessionWithID(newIdleConn(t), DefaultConfig(), sid),
 	}
+	defer active.session.Close()
 	copy(active.initiatorPublicKey[:], clientPub)
 	copy(active.responderPrivateKey[:], serverPriv)
 	active.nonce.Store(1)
@@ -483,6 +484,7 @@ func TestListener_SessionResumption_WrongKey_HijackingAttempt(t *testing.T) {
 		id:      sid,
 		session: NewSessionWithID(newIdleConn(t), DefaultConfig(), sid),
 	}
+	defer active.session.Close()
 	copy(active.initiatorPublicKey[:], legitPub)
 	copy(active.responderPrivateKey[:], serverPriv)
 	active.nonce.Store(0)

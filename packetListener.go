@@ -561,6 +561,13 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 		if ln.TransparentResumption {
 			return
 		}
+		select {
+		case <-ln.die:
+			return
+		case ln.acceptChan <- activeSess.session:
+			return
+		default:
+		}
 		timer := time.NewTimer(ln.acceptEnqueueTimeout())
 		defer timer.Stop()
 		select {
@@ -634,6 +641,14 @@ func (ln *Listener) handlePacketHandshake(payload []byte, raddr net.Addr, udpAdd
 		releaseResources()
 	}
 
+	select {
+	case <-ln.die:
+		_ = s.Close()
+		return
+	case ln.acceptChan <- s:
+		return
+	default:
+	}
 	timer := time.NewTimer(ln.acceptEnqueueTimeout())
 	defer timer.Stop()
 	select {

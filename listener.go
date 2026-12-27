@@ -115,6 +115,7 @@ type Listener struct {
 type activeSession struct {
 	id                  uint64 // primary/initial SID
 	sids                []uint64
+	sidsBuf             [maxActiveSessionIDs]uint64
 	session             *Session
 	subConn             *packetSubConn
 	resumeMu            sync.Mutex
@@ -430,6 +431,14 @@ func (ln *Listener) handleIncomingStreamConn(conn net.Conn, releaseSem func()) {
 	if isResumed && ln.TransparentResumption {
 		return
 	}
+	select {
+	case <-ln.die:
+		_ = activeSess.session.Close()
+		return
+	case ln.acceptChan <- activeSess.session:
+		return
+	default:
+	}
 	timer := time.NewTimer(ln.acceptEnqueueTimeout())
 	defer timer.Stop()
 	select {
@@ -447,14 +456,30 @@ func initiatorSignedMessage(dst, signedFields []byte) []byte {
 }
 
 func responderSignedMessage(dst, responderFields, initiatorPayload []byte) []byte {
-	h := sha256.New()
-	h.Write([]byte(transcriptLabel))
-	h.Write(initiatorPayload)
+	var sum [sha256.Size]byte
+	if len(transcriptLabel)+len(initiatorPayload) <= 640 {
+		var buf [640]byte
+		n := copy(buf[:], transcriptLabel)
+		n += copy(buf[n:], initiatorPayload)
+		sum = sha256.Sum256(buf[:n])
+	} else {
+		h := sha256.New()
+		h.Write([]byte(transcriptLabel))
+		h.Write(initiatorPayload)
+		h.Sum(sum[:0])
+	}
 	dst = append(dst, responderFields...)
-	return h.Sum(dst)
+	return append(dst, sum[:]...)
 }
 
 func computeKeysTranscript(initiatorPayload, responderSignedFields []byte) [32]byte {
+	if len(keysTranscriptLabel)+len(initiatorPayload)+len(responderSignedFields) <= 640 {
+		var buf [640]byte
+		n := copy(buf[:], keysTranscriptLabel)
+		n += copy(buf[n:], initiatorPayload)
+		n += copy(buf[n:], responderSignedFields)
+		return sha256.Sum256(buf[:n])
+	}
 	h := sha256.New()
 	h.Write([]byte(keysTranscriptLabel))
 	h.Write(initiatorPayload)
@@ -562,11 +587,12 @@ func (ln *Listener) registerNewActiveSession(sid uint64, s *Session, pubKey []by
 	}
 	activeSess := &activeSession{
 		id:         sid,
-		sids:       []uint64{sid},
 		session:    s,
 		subConn:    sub,
 		addrDigest: addrDigest,
 	}
+	activeSess.sidsBuf[0] = sid
+	activeSess.sids = activeSess.sidsBuf[:1]
 	copy(activeSess.initiatorPublicKey[:], pubKey)
 	copy(activeSess.responderPrivateKey[:], priv)
 

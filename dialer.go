@@ -196,13 +196,17 @@ func initiatorExchange(
 	}
 
 	var retryToken []byte
-	pbuf := handshakeBuffer.Get().(*[]byte)
-	defer handshakeBuffer.Put(pbuf)
-
 	dc, isDatagram := conn.(*datagramConn)
+	var pbuf *[]byte
+	var dgramSlab *[]byte
 	var dgramBuf []byte
 	if isDatagram {
-		dgramBuf = make([]byte, defaultDatagramBufSize)
+		dgramSlab = defaultAllocator.Get(defaultDatagramBufSize)
+		dgramBuf = (*dgramSlab)[:defaultDatagramBufSize]
+		defer defaultAllocator.Put(dgramSlab)
+	} else {
+		pbuf = handshakeBuffer.Get().(*[]byte)
+		defer handshakeBuffer.Put(pbuf)
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
@@ -603,7 +607,6 @@ func wrapTransport(conn net.Conn) net.Conn {
 	}
 	dc := &datagramConn{
 		Conn:        conn,
-		buf:         make([]byte, defaultDatagramBufSize),
 		isRawIP:     isRawIP,
 		rawReader:   rawReader,
 		batchReader: batchReader,

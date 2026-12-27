@@ -86,8 +86,9 @@ type Session struct {
 	txSessionID atomic.Uint64
 	sidMgr      sidManager
 
-	config *Config
-	crypto *packetCrypto
+	config    *Config
+	configVal Config
+	crypto    *packetCrypto
 
 	connMu    sync.RWMutex
 	conn      io.ReadWriteCloser
@@ -98,6 +99,7 @@ type Session struct {
 	channels   map[uint32]*Channel
 
 	writer       *writeScheduler
+	writerState  writeScheduler
 	flow         SessionFlow
 	recovery     atomic.Pointer[lossRecovery]
 	recoveryOnce sync.Once
@@ -235,11 +237,19 @@ func NewSessionWithID(conn io.ReadWriteCloser, cfg *Config, id uint64) *Session 
 }
 
 func newSession(conn io.ReadWriteCloser, cfg *Config, id uint64, crypto *packetCrypto, isServer bool) *Session {
-	if cfg == nil {
-		cfg = DefaultConfig()
+	s := &Session{
+		crypto:   crypto,
+		conn:     conn,
+		channels: make(map[uint32]*Channel),
+		die:      make(chan struct{}),
 	}
-	c := *cfg
-	cfg = &c
+	if cfg == nil {
+		s.configVal = *DefaultConfig()
+	} else {
+		s.configVal = *cfg
+	}
+	cfg = &s.configVal
+	s.config = cfg
 
 	if cfg.MaxFrameDataSize == 0 {
 		cfg.MaxFrameDataSize = DEFAULT_MAX_FRAME_DATA_LEN
@@ -291,14 +301,7 @@ func newSession(conn io.ReadWriteCloser, cfg *Config, id uint64, crypto *packetC
 		cfg.SessionIDPoolSize = maxActiveSessionIDs
 	}
 
-	s := &Session{
-		config:     cfg,
-		crypto:     crypto,
-		conn:       conn,
-		channels:   make(map[uint32]*Channel),
-		ackTracker: newAckTracker(int(cfg.StreamingAckRatio)),
-		die:        make(chan struct{}),
-	}
+	s.ackTracker = newAckTracker(int(cfg.StreamingAckRatio))
 	s.txSessionID.Store(id)
 	s.sidMgr.active[0] = sessionIDEntry{seq: 0, id: id}
 	s.sidMgr.activeCount = 1
@@ -311,7 +314,8 @@ func newSession(conn io.ReadWriteCloser, cfg *Config, id uint64, crypto *packetC
 	}
 
 	s.flow.init(int32(cfg.InitialSessionWindow), s)
-	s.writer = newWriteScheduler(s, conn, int(cfg.MaxWriteBufferSize))
+	s.writer = &s.writerState
+	s.writerState.init(s, conn, int(cfg.MaxWriteBufferSize))
 
 	if lr := s.recovery.Load(); lr != nil {
 		go lr.runLoop()
@@ -1639,6 +1643,27 @@ func (s *Session) Resume(conn net.Conn) error {
 	return d.resume(conn)
 }
 
+var closeTimerPool = sync.Pool{}
+
+func acquireCloseTimer(d time.Duration) *time.Timer {
+	if v := closeTimerPool.Get(); v != nil {
+		t := v.(*time.Timer)
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func releaseCloseTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	closeTimerPool.Put(t)
+}
+
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.hooksMu.Lock()
@@ -1672,7 +1697,13 @@ func (s *Session) Close() error {
 		s.writer.Close()
 		select {
 		case <-s.writer.exited:
-		case <-time.After(2 * gracefulFlushTimeout):
+		default:
+			t := acquireCloseTimer(2 * gracefulFlushTimeout)
+			select {
+			case <-s.writer.exited:
+			case <-t.C:
+			}
+			releaseCloseTimer(t)
 		}
 
 		s.ackTracker.close()

@@ -4,7 +4,6 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
-	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -253,6 +252,67 @@ func chacha20HPMask(k *[8]uint32, sample []byte) [5]byte {
 	return out
 }
 
+// hmacSHA256Stack computes RFC 2104 HMAC-SHA256 strictly on the stack (0 allocs)
+// for messages up to 96 bytes (all Protocol v3 HKDF Extract/Expand inputs are <= 64B).
+func hmacSHA256Stack(key, msg []byte) [sha256.Size]byte {
+	var kBlock [64]byte
+	if len(key) > len(kBlock) {
+		kh := sha256.Sum256(key)
+		copy(kBlock[:], kh[:])
+		wipeBytes(kh[:])
+	} else {
+		copy(kBlock[:], key)
+	}
+
+	var innerBuf [64 + 96]byte
+	for i := 0; i < 64; i++ {
+		innerBuf[i] = kBlock[i] ^ 0x36
+	}
+	var innerSum [sha256.Size]byte
+	if len(msg) <= 96 {
+		copy(innerBuf[64:], msg)
+		innerSum = sha256.Sum256(innerBuf[:64+len(msg)])
+	} else {
+		h := sha256.New()
+		h.Write(innerBuf[:64])
+		h.Write(msg)
+		h.Sum(innerSum[:0])
+	}
+
+	var outerBuf [64 + sha256.Size]byte
+	for i := 0; i < 64; i++ {
+		outerBuf[i] = kBlock[i] ^ 0x5c
+	}
+	copy(outerBuf[64:], innerSum[:])
+	out := sha256.Sum256(outerBuf[:])
+
+	wipeBytes(kBlock[:])
+	wipeBytes(innerBuf[:])
+	wipeBytes(innerSum[:])
+	wipeBytes(outerBuf[:])
+	return out
+}
+
+// hkdfExtractSHA256 computes RFC 5869 HKDF-Extract(salt, ikm) with 0 heap allocations.
+func hkdfExtractSHA256(ikm, salt []byte) [sha256.Size]byte {
+	if len(salt) == 0 {
+		var zeroSalt [sha256.Size]byte
+		return hmacSHA256Stack(zeroSalt[:], ikm)
+	}
+	return hmacSHA256Stack(salt, ikm)
+}
+
+// hkdfExpandSHA256 computes single-block RFC 5869 HKDF-Expand(prk, info, L)
+// for L <= 32 with 0 heap allocations.
+func hkdfExpandSHA256(prk []byte, info string) [sha256.Size]byte {
+	var msg [64]byte
+	n := copy(msg[:], info)
+	msg[n] = 0x01
+	out := hmacSHA256Stack(prk, msg[:n+1])
+	wipeBytes(msg[:n+1])
+	return out
+}
+
 // aeadKeyGen holds one immutable directional AEAD key generation (RFC 9001 Key Phase).
 type aeadKeyGen struct {
 	aead   cipher.AEAD
@@ -267,19 +327,15 @@ func deriveAEADKeyGen(suite CipherSuite, secret []byte, phase bool, gen uint64) 
 	if suite == CipherChaCha20Poly1305 {
 		keyLen = 32
 	}
-	key, err := hkdf.Expand(sha256.New, secret, "muxocket v3 key", keyLen)
-	if err != nil {
-		return nil, err
-	}
-	ivBytes, err := hkdf.Expand(sha256.New, secret, "muxocket v3 iv", 12)
-	if err != nil {
-		return nil, err
-	}
+	keyBuf := hkdfExpandSHA256(secret, "muxocket v3 key")
+	ivBuf := hkdfExpandSHA256(secret, "muxocket v3 iv")
+	defer wipeBytes(keyBuf[:])
+	defer wipeBytes(ivBuf[:])
 
 	var aead cipher.AEAD
 	switch suite {
 	case CipherAES128GCM:
-		blk, err := aes.NewCipher(key)
+		blk, err := aes.NewCipher(keyBuf[:keyLen])
 		if err != nil {
 			return nil, err
 		}
@@ -288,7 +344,8 @@ func deriveAEADKeyGen(suite CipherSuite, secret []byte, phase bool, gen uint64) 
 			return nil, err
 		}
 	case CipherChaCha20Poly1305:
-		aead, err = chacha20poly1305.New(key)
+		var err error
+		aead, err = chacha20poly1305.New(keyBuf[:keyLen])
 		if err != nil {
 			return nil, err
 		}
@@ -301,19 +358,15 @@ func deriveAEADKeyGen(suite CipherSuite, secret []byte, phase bool, gen uint64) 
 		phase: phase,
 		gen:   gen,
 	}
-	copy(kg.iv[:], ivBytes)
+	copy(kg.iv[:], ivBuf[:12])
 	copy(kg.secret[:], secret)
-	wipeBytes(key)
-	wipeBytes(ivBytes)
 	return kg, nil
 }
 
 func (kg *aeadKeyGen) nextKeyGen(suite CipherSuite) (*aeadKeyGen, error) {
-	nextSecret, err := hkdf.Expand(sha256.New, kg.secret[:], "muxocket v3 ku", 32)
-	if err != nil {
-		return nil, err
-	}
-	return deriveAEADKeyGen(suite, nextSecret, !kg.phase, kg.gen+1)
+	nextSecret := hkdfExpandSHA256(kg.secret[:], "muxocket v3 ku")
+	defer wipeBytes(nextSecret[:])
+	return deriveAEADKeyGen(suite, nextSecret[:], !kg.phase, kg.gen+1)
 }
 
 func writePacketNonce(dst *[12]byte, iv *[12]byte, pn uint64) {
@@ -414,6 +467,14 @@ type rxKeyState struct {
 	closed     bool
 }
 
+// closedRxKeyState is an immutable zero-secret sentinel stored on zeroize() to avoid
+// allocating a new rxKeyState during Session.Close().
+var closedRxKeyState = &rxKeyState{
+	cur:    &aeadKeyGen{},
+	next:   &aeadKeyGen{},
+	closed: true,
+}
+
 // packetCrypto manages per-session RFC 9001 AEAD + Header Protection + Key Phase + Anti-Replay.
 type packetCrypto struct {
 	suite            CipherSuite
@@ -457,43 +518,34 @@ func newPacketCrypto(
 	if err != nil {
 		return nil, err
 	}
+	defer wipeBytes(shared)
 
-	master, err := hkdf.Extract(sha256.New, shared, transcriptHash)
-	if err != nil {
-		return nil, err
-	}
-	c2sSecret, err := hkdf.Expand(sha256.New, master, "muxocket v3 c2s", 32)
-	if err != nil {
-		return nil, err
-	}
-	s2cSecret, err := hkdf.Expand(sha256.New, master, "muxocket v3 s2c", 32)
-	if err != nil {
-		return nil, err
-	}
+	master := hkdfExtractSHA256(shared, transcriptHash)
+	defer wipeBytes(master[:])
+	c2sSecret := hkdfExpandSHA256(master[:], "muxocket v3 c2s")
+	defer wipeBytes(c2sSecret[:])
+	s2cSecret := hkdfExpandSHA256(master[:], "muxocket v3 s2c")
+	defer wipeBytes(s2cSecret[:])
 
-	txSec, rxSec := s2cSecret, c2sSecret
+	txSec, rxSec := s2cSecret[:], c2sSecret[:]
 	if isClient {
-		txSec, rxSec = c2sSecret, s2cSecret
+		txSec, rxSec = c2sSecret[:], s2cSecret[:]
 	}
 
 	hpKeyLen := 16
 	if suite == CipherChaCha20Poly1305 {
 		hpKeyLen = 32
 	}
-	txHPKey, err := hkdf.Expand(sha256.New, txSec, "muxocket v3 hp", hpKeyLen)
-	if err != nil {
-		return nil, err
-	}
-	rxHPKey, err := hkdf.Expand(sha256.New, rxSec, "muxocket v3 hp", hpKeyLen)
-	if err != nil {
-		return nil, err
-	}
+	txHPKey := hkdfExpandSHA256(txSec, "muxocket v3 hp")
+	defer wipeBytes(txHPKey[:])
+	rxHPKey := hkdfExpandSHA256(rxSec, "muxocket v3 hp")
+	defer wipeBytes(rxHPKey[:])
 
-	txHP, err := newHeaderProtector(suite, txHPKey)
+	txHP, err := newHeaderProtector(suite, txHPKey[:hpKeyLen])
 	if err != nil {
 		return nil, err
 	}
-	rxHP, err := newHeaderProtector(suite, rxHPKey)
+	rxHP, err := newHeaderProtector(suite, rxHPKey[:hpKeyLen])
 	if err != nil {
 		return nil, err
 	}
@@ -503,10 +555,6 @@ func newPacketCrypto(
 		return nil, err
 	}
 	rxCur, err := deriveAEADKeyGen(suite, rxSec, false, 0)
-	if err != nil {
-		return nil, err
-	}
-	rxNext, err := rxCur.nextKeyGen(suite)
 	if err != nil {
 		return nil, err
 	}
@@ -523,14 +571,8 @@ func newPacketCrypto(
 		integrityLimit: intLim,
 	}
 	pc.txCur.Store(txCur)
-	pc.rxState.Store(&rxKeyState{cur: rxCur, next: rxNext})
-	copy(pc.baseMasterSecret[:], master)
-	wipeBytes(shared)
-	wipeBytes(master)
-	wipeBytes(c2sSecret)
-	wipeBytes(s2cSecret)
-	wipeBytes(txHPKey)
-	wipeBytes(rxHPKey)
+	pc.rxState.Store(&rxKeyState{cur: rxCur})
+	copy(pc.baseMasterSecret[:], master[:])
 	return pc, nil
 }
 
@@ -550,13 +592,7 @@ func (pc *packetCrypto) zeroize() {
 		st.cur.zeroize()
 		st.prev.zeroize()
 		st.next.zeroize()
-		pc.rxState.Store(&rxKeyState{
-			cur:        st.cur,
-			prev:       st.prev,
-			next:       st.next,
-			curStartPN: st.curStartPN,
-			closed:     true,
-		})
+		pc.rxState.Store(closedRxKeyState)
 	}
 	pc.rxMu.Unlock()
 	pc.txMu.Unlock()
@@ -616,30 +652,18 @@ func (pc *packetCrypto) rekeyOnResumptionShared(
 	copy(salt[32:64], transcriptHash[:32])
 	defer wipeBytes(salt[:])
 
-	master, err := hkdf.Extract(sha256.New, shared, salt[:])
-	if err != nil {
-		return err
-	}
-	defer wipeBytes(master)
-	c2sSec, err := hkdf.Expand(sha256.New, master, "muxocket v3 resume c2s", 32)
-	if err != nil {
-		return err
-	}
-	defer wipeBytes(c2sSec)
-	s2cSec, err := hkdf.Expand(sha256.New, master, "muxocket v3 resume s2c", 32)
-	if err != nil {
-		return err
-	}
-	defer wipeBytes(s2cSec)
-	nextBase, err := hkdf.Expand(sha256.New, master, "muxocket v3 next base", 32)
-	if err != nil {
-		return err
-	}
-	defer wipeBytes(nextBase)
+	master := hkdfExtractSHA256(shared, salt[:])
+	defer wipeBytes(master[:])
+	c2sSec := hkdfExpandSHA256(master[:], "muxocket v3 resume c2s")
+	defer wipeBytes(c2sSec[:])
+	s2cSec := hkdfExpandSHA256(master[:], "muxocket v3 resume s2c")
+	defer wipeBytes(s2cSec[:])
+	nextBase := hkdfExpandSHA256(master[:], "muxocket v3 next base")
+	defer wipeBytes(nextBase[:])
 
-	txSec, rxSec := s2cSec, c2sSec
+	txSec, rxSec := s2cSec[:], c2sSec[:]
 	if isClient {
-		txSec, rxSec = c2sSec, s2cSec
+		txSec, rxSec = c2sSec[:], s2cSec[:]
 	}
 
 	// Deterministic phase bit from resumeNonce guarantees TX/RX phase alignment
@@ -655,23 +679,19 @@ func (pc *packetCrypto) rekeyOnResumptionShared(
 	if err != nil {
 		return err
 	}
-	newRXNext, err := newRX.nextKeyGen(pc.suite)
-	if err != nil {
-		return err
-	}
 
 	// Ratchet baseMasterSecret forward for post-compromise security and wipe discarded secrets.
-	copy(pc.baseMasterSecret[:], nextBase)
+	copy(pc.baseMasterSecret[:], nextBase[:])
 	pc.txCur.Store(newTX)
 	pc.txPacketsInPhase.Store(0)
 	pc.txKeyPhase.Store(newTX.gen)
 	oldTX.zeroize()
 
 	oldRX.prev.zeroize()
+	oldRX.next.zeroize()
 	pc.rxState.Store(&rxKeyState{
 		cur:        newRX,
 		prev:       oldRX.cur,
-		next:       newRXNext,
 		curStartPN: pc.rxReplayLargest.Load(),
 	})
 	return nil
@@ -804,13 +824,42 @@ func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint
 	} else {
 		// KeyPhase differs from current: either a newly initiated key update (next, only for newer PNs)
 		// or a delayed out-of-order packet from the previous phase (prev).
-		if allowPromote && next != nil && next.phase == keyPhase {
-			primary = next
-			usedNext = true
-			if prev != nil && prev.phase == keyPhase {
-				fallback = prev
+		if allowPromote {
+			if next == nil {
+				// Lazily derive and cache the next key generation at most once per current generation:
+				// avoids speculative HKDF + AEAD setup on every handshake while staying DoS-safe.
+				pc.rxMu.Lock()
+				curSt := pc.rxState.Load()
+				if pc.closed || curSt == nil || curSt.closed {
+					pc.rxMu.Unlock()
+					return nil, 0, ErrSessionClosed
+				}
+				if curSt.cur == cur {
+					if curSt.next == nil {
+						if derived, derr := curSt.cur.nextKeyGen(pc.suite); derr == nil {
+							next = derived
+							pc.rxState.Store(&rxKeyState{
+								cur:        curSt.cur,
+								prev:       curSt.prev,
+								next:       derived,
+								curStartPN: curSt.curStartPN,
+							})
+						}
+					} else {
+						next = curSt.next
+					}
+				}
+				pc.rxMu.Unlock()
 			}
-		} else if prev != nil && prev.phase == keyPhase {
+			if next != nil && next.phase == keyPhase {
+				primary = next
+				usedNext = true
+				if prev != nil && prev.phase == keyPhase {
+					fallback = prev
+				}
+			}
+		}
+		if primary == nil && prev != nil && prev.phase == keyPhase {
 			primary = prev
 		}
 	}
@@ -879,14 +928,9 @@ func (pc *packetCrypto) unprotectAndOpen(pkt []byte, pnOffset int) ([]byte, uint
 			pc.rxReplay.record(pn)
 			pc.rxReplayLargest.Store(pc.rxReplay.largest)
 			curSt.prev.zeroize()
-			var nn *aeadKeyGen
-			if derived, derr := primary.nextKeyGen(pc.suite); derr == nil {
-				nn = derived
-			}
 			pc.rxState.Store(&rxKeyState{
 				cur:        primary,
 				prev:       curSt.cur,
-				next:       nn,
 				curStartPN: pn,
 			})
 		} else {

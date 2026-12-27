@@ -98,7 +98,7 @@ type writeScheduler struct {
 	closed    atomic.Bool
 }
 
-func newWriteScheduler(s *Session, conn io.Writer, queueDepth int) *writeScheduler {
+func (ws *writeScheduler) init(s *Session, conn io.Writer, queueDepth int) {
 	if queueDepth <= 0 {
 		queueDepth = 32
 	}
@@ -107,18 +107,21 @@ func newWriteScheduler(s *Session, conn io.Writer, queueDepth int) *writeSchedul
 		ctrlDepth = 32
 	}
 
-	ws := &writeScheduler{
-		session:   s,
-		conn:      conn,
-		connReady: make(chan struct{}, 1),
-		writes:    make(chan writeFrame, queueDepth),
-		ctrlQueue: make(chan writeFrame, ctrlDepth),
-		wakeCh:    make(chan struct{}, 1),
-		die:       make(chan struct{}),
-		exited:    make(chan struct{}),
-	}
+	ws.session = s
+	ws.conn = conn
+	ws.connReady = make(chan struct{}, 1)
+	ws.writes = make(chan writeFrame, queueDepth)
+	ws.ctrlQueue = make(chan writeFrame, ctrlDepth)
+	ws.wakeCh = make(chan struct{}, 1)
+	ws.die = make(chan struct{})
+	ws.exited = make(chan struct{})
 
 	go ws.writeLoop()
+}
+
+func newWriteScheduler(s *Session, conn io.Writer, queueDepth int) *writeScheduler {
+	ws := new(writeScheduler)
+	ws.init(s, conn, queueDepth)
 	return ws
 }
 

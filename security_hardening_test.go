@@ -3,6 +3,7 @@ package muxocket
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -995,4 +996,110 @@ func TestSecurityAudit_L2_L3_L5_MiscHardening(t *testing.T) {
 	}
 	_, _ = pln.Accept() // waits until buggy returns net.ErrClosed without panicking
 	_ = pln.Close()
+}
+
+// Verifies stack HKDF-SHA256 matches stdlib crypto/hkdf bit-for-bit with 0 allocs/op,
+// and lazy rxNext caches at most once under forged flipped-phase floods.
+func TestCryptoV3_StackHKDF_Equivalence_And_LazyRxNext(t *testing.T) {
+	ikm := make([]byte, 32)
+	_, _ = rand.Read(ikm)
+
+	salts := [][]byte{
+		nil,
+		make([]byte, 32),
+		make([]byte, 64),
+		make([]byte, 100), // > SHA-256 block size
+	}
+	for _, s := range salts {
+		_, _ = rand.Read(s)
+		wantPRK, err := hkdf.Extract(sha256.New, ikm, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotPRK := hkdfExtractSHA256(ikm, s)
+		if !bytes.Equal(gotPRK[:], wantPRK) {
+			t.Fatalf("hkdfExtractSHA256 mismatch for saltLen=%d", len(s))
+		}
+
+		for _, label := range []string{
+			"muxocket v3 c2s",
+			"muxocket v3 s2c",
+			"muxocket v3 hp",
+			"muxocket v3 key",
+			"muxocket v3 iv",
+			"muxocket v3 ku",
+			"muxocket v3 resume c2s",
+			"muxocket v3 resume s2c",
+			"muxocket v3 next base",
+		} {
+			for _, outLen := range []int{12, 16, 32} {
+				wantOut, err := hkdf.Expand(sha256.New, wantPRK, label, outLen)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gotOut := hkdfExpandSHA256(gotPRK[:], label)
+				if !bytes.Equal(gotOut[:outLen], wantOut) {
+					t.Fatalf("hkdfExpandSHA256 mismatch for label=%q len=%d", label, outLen)
+				}
+			}
+		}
+	}
+
+	// Verify strictly 0 allocs/op for HKDF Extract + Expand on 32B/64B salts.
+	salt64 := salts[2]
+	allocs := testing.AllocsPerRun(200, func() {
+		prk := hkdfExtractSHA256(ikm, salt64)
+		_ = hkdfExpandSHA256(prk[:], "muxocket v3 key")
+	})
+	if allocs != 0 {
+		t.Fatalf("stack HKDF allocated %.2f allocs/op, want 0", allocs)
+	}
+
+	// Verify lazy rxNext is nil initially, caches once under forged flipped-phase packets,
+	// and promotes cleanly on a genuine key update.
+	cPriv, _ := generateEphemeralX25519()
+	sPriv, _ := generateEphemeralX25519()
+	th := sha256.Sum256([]byte("lazy-rxnext-test"))
+	cCrypto, err := newPacketCrypto(CipherAES128GCM, cPriv, sPriv.PublicKey().Bytes(), th[:], true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sCrypto, err := newPacketCrypto(CipherAES128GCM, sPriv, cPriv.PublicKey().Bytes(), th[:], false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sCrypto.rxState.Load().next != nil {
+		t.Fatal("expected lazy rxNext == nil right after handshake")
+	}
+
+	// Send a forged packet with flipped key phase (valid HP, corrupted ciphertext tag).
+	_ = cCrypto.initiateKeyUpdate()
+	validUpdated := sealTestPacket(cCrypto, 0x5555, 1, []byte{frameTypePing, 1, 2, 3, 4})
+	forged := append([]byte(nil), validUpdated...)
+	forged[len(forged)-1] ^= 0xFF
+	if _, _, err := sCrypto.unprotectAndOpen(forged, ShortHeaderBaseLen); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("expected ErrDecryptFailed on forged flipped-phase packet, got %v", err)
+	}
+	cachedNext := sCrypto.rxState.Load().next
+	if cachedNext == nil {
+		t.Fatal("expected rxNext to be cached after first flipped-phase probe")
+	}
+	// Subsequent forged packets reuse cachedNext without re-deriving.
+	forged2 := append([]byte(nil), validUpdated...)
+	forged2[len(forged2)-2] ^= 0xAA
+	if _, _, err := sCrypto.unprotectAndOpen(forged2, ShortHeaderBaseLen); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("expected ErrDecryptFailed on 2nd forged packet, got %v", err)
+	}
+	if sCrypto.rxState.Load().next != cachedNext {
+		t.Fatal("rxNext was re-derived on repeated forged flipped-phase packet")
+	}
+
+	// Genuine key-updated packet promotes cleanly.
+	if _, pn, err := sCrypto.unprotectAndOpen(validUpdated, ShortHeaderBaseLen); err != nil || pn != 1 {
+		t.Fatalf("genuine key-updated packet failed after forged probe: pn=%d err=%v", pn, err)
+	}
+	if sCrypto.rxState.Load().cur.gen != 1 || sCrypto.rxState.Load().next != nil {
+		t.Fatalf("unexpected rxState after promotion: gen=%d next=%v",
+			sCrypto.rxState.Load().cur.gen, sCrypto.rxState.Load().next)
+	}
 }
