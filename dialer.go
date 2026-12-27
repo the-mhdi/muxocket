@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	DefaultHandshakeTimeout    = 5 * time.Second
+	DefaultHandshakeTimeout    = 4 * time.Second
 	defaultDatagramBufSize     = 2048
 	maxUDPPayload              = 65535
 	maxHandshakeVerifyFailures = 64

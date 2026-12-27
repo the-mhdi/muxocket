@@ -499,18 +499,18 @@ func (c *simIPClientConn) Read(b []byte) (int, error) {
 		return copy(b, pkt), nil
 	}
 }
-func (c *simIPClientConn) Write(b []byte) (int, error)       { return c.pc.WriteTo(b, c.target) }
-func (c *simIPClientConn) Close() error                      { c.once.Do(func() { close(c.die) }); return nil }
-func (c *simIPClientConn) LocalAddr() net.Addr               { return c.pc.LocalAddr() }
-func (c *simIPClientConn) RemoteAddr() net.Addr              { return c.target }
-func (c *simIPClientConn) SetDeadline(t time.Time) error     { return nil }
-func (c *simIPClientConn) SetReadDeadline(t time.Time) error { return nil }
+func (c *simIPClientConn) Write(b []byte) (int, error)        { return c.pc.WriteTo(b, c.target) }
+func (c *simIPClientConn) Close() error                       { c.once.Do(func() { close(c.die) }); return nil }
+func (c *simIPClientConn) LocalAddr() net.Addr                { return c.pc.LocalAddr() }
+func (c *simIPClientConn) RemoteAddr() net.Addr               { return c.target }
+func (c *simIPClientConn) SetDeadline(t time.Time) error      { return nil }
+func (c *simIPClientConn) SetReadDeadline(t time.Time) error  { return nil }
 func (c *simIPClientConn) SetWriteDeadline(t time.Time) error { return nil }
 
 // Verifies v2 SessionID-based packetSubConn bridging:
-// 1. Multiple sessions sharing the EXACT same source IP (e.g. Raw IP behind NAT)
-//    are cleanly routed by SessionID rather than IP.
-// 2. Stray packets with unknown SessionIDs do not allocate packetSubConns.
+//  1. Multiple sessions sharing the EXACT same source IP (e.g. Raw IP behind NAT)
+//     are cleanly routed by SessionID rather than IP.
+//  2. Stray packets with unknown SessionIDs do not allocate packetSubConns.
 func TestPacketListener_SessionID_SameIPMultiplexing_And_SpoofResistance(t *testing.T) {
 	srvPconn, cliPconn := newSimulatedIPPair()
 	defer srvPconn.Close()
@@ -680,6 +680,7 @@ func BenchmarkThroughput_UDP(b *testing.B) {
 	chunkSizes := []int{
 		1 * 1024,
 		8 * 1024,
+		16 * 1024,
 		32 * 1024,
 		64 * 1024,
 	}
